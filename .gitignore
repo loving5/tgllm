@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+# local dev secrets/state (real config lives in the per-user config dir)
+config.json
+state.json
+# private maintainer/AI notes — never commit
+NOTES.md

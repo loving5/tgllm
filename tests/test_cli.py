@@ -1,0 +1,175 @@
+"""CLI tests: interactive menu, setup wizard flow, user-ID detection."""
+
+import io
+import json
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from tgllm import cli
+
+
+class FakeStdin(io.StringIO):
+    def isatty(self):
+        return True
+
+
+def feed(monkeypatch, inputs):
+    """Fake an interactive terminal typing the given lines."""
+    it = iter(inputs)
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(it))
+    monkeypatch.setattr(sys, "stdin", FakeStdin())
+
+
+def valid_token(*a, **k):
+    return "testbot"
+
+
+def detected_user(*a, **k):
+    return (123, "testuser", "ok")
+
+
+def conflicted(*a, **k):
+    return None, None, "conflict"
+
+
+def two_models(*a, **k):
+    return ["model-a", "model-b"]
+
+
+def test_setup_wizard_via_menu(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli, "wait_for_user_message", detected_user)
+    monkeypatch.setattr(cli.llm, "list_models", two_models)
+    # menu=2, token, is-this-you="", add-another="", url="", model=2, quit
+    feed(monkeypatch, ["2", "faketoken123", "", "", "", "2", "q"])
+    assert cli.main([]) == 0
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["token"] == "faketoken123"
+    assert cfg["allowed_users"] == [123]
+    assert cfg["base_url"] == "http://localhost:11434/v1"
+    assert cfg["model"] == "model-b"
+
+
+def test_menu_survives_exceptions(monkeypatch, tmp_path):
+    monkeypatch.setenv("TGLLM_CONFIG", str(tmp_path / "config.json"))
+
+    def boom(args):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(cli, "cmd_doctor", boom)
+    feed(monkeypatch, ["3", ""])  # doctor -> crash -> pause -> exit 1
+    assert cli.main([]) == 1
+
+
+def test_setup_conflict_aborts_without_saving(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli, "wait_for_user_message", conflicted)
+    feed(monkeypatch, ["2", "faketoken123", "q"])
+    assert cli.main([]) == 0
+    assert not cfg_path.exists()
+
+
+def test_doctor_malformed_config_is_friendly(monkeypatch, tmp_path, capsys):
+    """Regression: malformed JSON used to dump a raw traceback."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text("{ not json", encoding="utf-8")
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "Cannot read config file" in out
+    assert "Traceback" not in out
+
+
+class _TGHandler(BaseHTTPRequestHandler):
+    """Fake Telegram getUpdates: one bot-authored update, one real user message."""
+
+    def do_GET(self):
+        updates = [
+            {"update_id": 5, "message": {
+                "from": {"id": 7, "is_bot": True}, "text": "bot message"}},
+            {"update_id": 6, "message": {
+                "from": {"id": 42, "username": "alice", "is_bot": False}, "text": "hi"}},
+        ]
+        body = json.dumps({"ok": True, "result": updates}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_wait_for_user_message_parses_updates(monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), _TGHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(cli, "TELEGRAM_API",
+                            "http://127.0.0.1:%d" % server.server_address[1])
+        uid, label, status = cli.wait_for_user_message("faketoken", timeout=5)
+        assert (uid, label, status) == (42, "@alice", "ok")
+    finally:
+        server.shutdown()
+
+
+def test_wait_for_user_message_timeout(monkeypatch):
+    class EmptyHandler(_TGHandler):
+        def do_GET(self):
+            body = json.dumps({"ok": True, "result": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), EmptyHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(cli, "TELEGRAM_API",
+                            "http://127.0.0.1:%d" % server.server_address[1])
+        # short timeout; the handler keeps answering with empty results
+        # until the deadline passes
+        uid, label, status = cli.wait_for_user_message("faketoken", timeout=1)
+        assert status == "timeout"
+        assert uid is None
+    finally:
+        server.shutdown()
+
+
+class _StatusHandler(BaseHTTPRequestHandler):
+    """getMe returning different status codes based on the token in the path."""
+
+    def do_GET(self):
+        if self.path.startswith("/botgood/getMe"):
+            status, body = 200, {"ok": True, "result": {"username": "my_bot"}}
+        elif self.path.startswith("/botbad/getMe"):
+            status, body = 401, {"ok": False, "description": "Unauthorized"}
+        else:
+            status, body = 500, {"ok": False}
+        payload = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_validate_token_status_mapping(monkeypatch):
+    server = HTTPServer(("127.0.0.1", 0), _StatusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(cli, "TELEGRAM_API",
+                            "http://127.0.0.1:%d" % server.server_address[1])
+        assert cli.validate_token("good") == "my_bot"
+        assert cli.validate_token("bad") == "invalid"
+        # 5xx is not proof the token is bad — must not say "invalid"
+        assert cli.validate_token("err") is None
+    finally:
+        server.shutdown()

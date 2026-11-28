@@ -1,0 +1,457 @@
+"""Terminal interface: tgllm setup / run / doctor / config."""
+
+import argparse
+import getpass
+import json
+import os
+import sys
+import tempfile
+import time
+import traceback
+
+import requests
+
+from . import __version__, bot, llm
+from .config import Config, ConfigError, DEFAULT_BASE_URL
+
+TELEGRAM_API = "https://api.telegram.org"
+
+_color_on = False
+_COLORS = {
+    "green": "\033[32m", "red": "\033[31m", "yellow": "\033[33m",
+    "cyan": "\033[36m", "bold": "\033[1m", "reset": "\033[0m",
+}
+
+
+def _init_color():
+    global _color_on
+    if sys.stdout.isatty():
+        if sys.platform == "win32":
+            os.system("")  # enable ANSI VT processing on Windows
+        _color_on = True
+
+
+def c(text, color):
+    return _COLORS[color] + text + _COLORS["reset"] if _color_on else text
+
+
+def ok(msg):
+    print(c("✅ ", "green") + msg)
+
+
+def fail(msg):
+    print(c("❌ ", "red") + msg)
+
+
+def info(msg):
+    print(c("ℹ️  ", "cyan") + msg)
+
+
+def ask(prompt, default=None, secret=False):
+    suffix = " [" + default + "]" if default else ""
+    label = c("? ", "bold") + prompt + suffix + ": "
+    if secret:
+        try:
+            value = getpass.getpass(label).strip()
+        except (getpass.GetPassWarning, EOFError):
+            value = input(label).strip()
+    else:
+        value = input(label).strip()
+    return value or (default or "")
+
+
+def ask_yes_no(prompt, default=True):
+    hint = "Y/n" if default else "y/N"
+    value = input(c("? ", "bold") + prompt + " [" + hint + "]: ").strip().lower()
+    if not value:
+        return default
+    return value.startswith("y")
+
+
+# ---------- telegram helpers ----------
+
+def validate_token(token):
+    """Return bot username if valid, 'invalid' if rejected, None if unverifiable."""
+    try:
+        r = requests.get(TELEGRAM_API + "/bot" + token + "/getMe", timeout=10)
+    except requests.RequestException:
+        return None
+    if r.ok:
+        return r.json()["result"].get("username", "?")
+    if r.status_code in (401, 404):
+        return "invalid"
+    return None  # server error / rate limit: can't verify either way
+
+
+def wait_for_user_message(token, timeout=120):
+    """Poll getUpdates until someone messages the bot.
+
+    Returns (user_id, label, status) where status is "ok", "timeout" or
+    "conflict" (another bot instance is already polling). Accepts messages
+    that arrived before the wait started.
+    """
+    url = TELEGRAM_API + "/bot" + token + "/getUpdates"
+    offset = None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        params = {"timeout": 10}
+        if offset is not None:
+            params["offset"] = offset
+        try:
+            r = requests.get(url, params=params, timeout=25)
+        except requests.RequestException:
+            continue
+        if r.status_code == 409:
+            return None, None, "conflict"
+        if not r.ok:
+            continue
+        try:
+            updates = r.json().get("result", [])
+        except ValueError:
+            continue  # non-JSON error page (proxy, gateway, ...)
+        for update in updates:
+            offset = update["update_id"] + 1
+            msg = update.get("message") or update.get("edited_message")
+            if msg and msg.get("from") and not msg["from"].get("is_bot"):
+                user = msg["from"]
+                label = "@" + user["username"] if user.get("username") \
+                    else user.get("first_name", "?")
+                return user["id"], label, "ok"
+    return None, None, "timeout"
+
+
+# ---------- setup wizard ----------
+
+def cmd_setup(args):
+    cfg = Config(args.config)
+    # these attrs only exist when argparse parsed the setup subcommand
+    arg_token = getattr(args, "token", None)
+    arg_owner_ids = getattr(args, "owner_id", None)
+    arg_url = getattr(args, "url", None)
+    arg_model = getattr(args, "model", None)
+    legacy = {}
+
+    # offer to import a legacy ./config.json (tgllm <= 0.0 style) as defaults
+    if os.path.exists("config.json") and os.path.abspath("config.json") != os.path.abspath(cfg.path):
+        try:
+            with open("config.json", encoding="utf-8") as f:
+                legacy = json.load(f)
+            info("Found config.json in the current directory — using its values as defaults.")
+        except Exception:
+            pass
+
+    print(c("\ntgllm setup", "bold") + " — let's get your bot running.\n")
+
+    # --- token ---
+    if arg_token:
+        cfg.token = arg_token
+    else:
+        print("Create a bot with @BotFather on Telegram if you haven't yet:")
+        print("  https://t.me/BotFather → /newbot → copy the token it gives you.\n")
+        while True:
+            token = ask("Bot token", default=legacy.get("token") or cfg.token or None, secret=True)
+            if not token:
+                continue
+            print("Validating token...")
+            result = validate_token(token)
+            if result == "invalid":
+                fail("Telegram rejected that token. Check it and try again.")
+            elif result is None:
+                if ask_yes_no("Cannot reach Telegram right now. Save this token anyway?", False):
+                    cfg.token = token
+                    break
+            else:
+                ok("Token valid — your bot is @" + result)
+                cfg.token = token
+                break
+
+    # --- allowed users ---
+    if arg_owner_ids:
+        cfg.allowed_users = [int(i) for i in arg_owner_ids]
+    else:
+        cfg.allowed_users = []
+        legacy_id = legacy.get("owner_id")
+        if legacy_id and ask_yes_no("Use your existing user ID (" + str(legacy_id) + ")?", True):
+            cfg.allowed_users.append(int(legacy_id))
+        else:
+            print("\nTo authorize yourself, tgllm needs your Telegram user ID.")
+            print("Just send any message to your bot — I'll watch for it for 2 minutes.")
+            print("(If you already sent one, that works too.)\n")
+            while not cfg.allowed_users:
+                uid, label, status = wait_for_user_message(cfg.token)
+                if status == "conflict":
+                    fail("Another instance of the bot is already polling Telegram.")
+                    info("Stop it first (close any running 'tgllm run'), then run setup again.")
+                    return 1
+                if uid is None:
+                    fail("No message received within 2 minutes.")
+                    if ask_yes_no("Try again?", True):
+                        continue
+                    manual = ask("Enter your numeric user ID manually (e.g. from @userinfobot)")
+                    if manual.isdigit():
+                        uid, label = int(manual), "manual entry"
+                    else:
+                        continue
+                ok("Detected user " + label + " (id " + str(uid) + ")")
+                if label != "manual entry" and not ask_yes_no("Is this you?", True):
+                    info("Okay, waiting for a different message...")
+                    continue
+                cfg.allowed_users.append(uid)
+        while ask_yes_no("Add another allowed user?", False):
+            print("Ask them to send any message to your bot — watching for 2 minutes...")
+            uid, label, status = wait_for_user_message(cfg.token)
+            if status == "conflict":
+                fail("Another instance of the bot is polling Telegram. Skipping.")
+            elif uid is None:
+                fail("No message received. Skipping.")
+            elif uid in cfg.allowed_users:
+                info("That user is already allowed.")
+            else:
+                ok("Detected user " + label + " (id " + str(uid) + ")")
+                cfg.allowed_users.append(uid)
+
+    # --- backend ---
+    if arg_url:
+        cfg.base_url = arg_url.rstrip("/")
+    else:
+        print("\nWhich OpenAI-compatible backend should the bot use?")
+        print("  Ollama:      http://localhost:11434/v1  (default)")
+        print("  LM Studio:   http://localhost:1234/v1")
+        print("  llama.cpp:   http://localhost:8080/v1\n")
+        cfg.base_url = ask("Backend URL",
+                           default=legacy.get("base_url") or cfg.base_url or DEFAULT_BASE_URL
+                           ).rstrip("/")
+
+    print("Checking " + cfg.base_url + " ...")
+    models = llm.list_models(cfg.base_url)
+    if models is None:
+        fail("Cannot reach the backend.")
+        info("You can still save this config, but the bot won't work until it's reachable.")
+    else:
+        ok("Backend reachable, " + str(len(models)) + " model(s) installed.")
+
+    # --- model ---
+    if arg_model:
+        cfg.model = arg_model
+    elif models:
+        print("\nPick a default model:")
+        for i, name in enumerate(models, 1):
+            print("  " + str(i) + ") " + name)
+        default_model = legacy.get("model") or cfg.model
+        while True:
+            choice = ask("Model number or name",
+                         default=default_model if default_model in models else None)
+            if not choice:
+                if default_model:
+                    cfg.model = default_model
+                    break
+                info("Enter a number from the list or a model name.")
+                continue
+            if choice.isdigit() and 1 <= int(choice) <= len(models):
+                cfg.model = models[int(choice) - 1]
+                break
+            cfg.model = choice
+            if choice not in models:
+                info("'" + choice + "' is not installed — saving anyway.")
+            break
+    elif not cfg.model:
+        cfg.model = ask("Default model name (e.g. qwen3:14b)",
+                        default=legacy.get("model") or None)
+
+    cfg.save()
+    print()
+    ok("Config saved to " + cfg.path)
+    print("\nYou're all set! Start the bot with:  " + c("tgllm run", "bold"))
+
+
+# ---------- doctor ----------
+
+def cmd_doctor(args):
+    cfg = Config(args.config)
+    print(c("\ntgllm doctor", "bold") + "\n")
+
+    if not cfg.exists():
+        fail("No config file found at " + cfg.path)
+        info("Run 'tgllm setup' to create one.")
+        return 1
+    ok("Config file: " + cfg.path)
+    cfg.load()
+
+    if not cfg.token:
+        fail("No bot token configured — run 'tgllm setup'.")
+    else:
+        result = validate_token(cfg.token)
+        if result == "invalid":
+            fail("Bot token is invalid (Telegram rejected it).")
+        elif result is None:
+            fail("Could not validate token (network or Telegram error).")
+        else:
+            ok("Bot token valid (@" + result + ")")
+
+    if cfg.allowed_users:
+        ok("Allowed users: " + ", ".join(str(u) for u in cfg.allowed_users))
+    else:
+        fail("No allowed users configured — nobody will be able to use the bot.")
+
+    models = llm.list_models(cfg.base_url)
+    if models is None:
+        fail("Backend unreachable at " + cfg.base_url)
+    else:
+        ok("Backend reachable at " + cfg.base_url + " (" + str(len(models)) + " models)")
+        if not cfg.model:
+            fail("No default model configured.")
+        elif cfg.model in models:
+            ok("Default model installed: " + cfg.model)
+        else:
+            fail("Default model '" + cfg.model + "' is not installed on the backend.")
+
+    state = cfg.state_path()
+    try:
+        state_dir = os.path.dirname(os.path.abspath(state))
+        os.makedirs(state_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=state_dir):
+            pass
+        ok("State file location writable: " + state)
+    except OSError:
+        fail("Cannot write state file at " + state)
+    return 0
+
+
+# ---------- config / run ----------
+
+def cmd_config(args):
+    cfg = Config(args.config)
+    if not cfg.exists():
+        fail("No config file found at " + cfg.path)
+        info("Run 'tgllm setup' to create one.")
+        return 1
+    cfg.load()
+    print(c("\ntgllm config", "bold") + "\n")
+    print("  Config file:    " + cfg.path)
+    print("  State file:     " + cfg.state_path())
+    print("  Bot token:      " + cfg.masked_token())
+    print("  Allowed users:  " + (", ".join(str(u) for u in cfg.allowed_users) or "(none)"))
+    print("  Backend URL:    " + cfg.base_url)
+    print("  Default model:  " + (cfg.model or "(none)"))
+    print("  History limit:  " + str(cfg.history_limit))
+    return 0
+
+
+def cmd_run(args):
+    cfg = Config(args.config)
+    if not cfg.exists():
+        fail("No config file found at " + cfg.path)
+        if sys.stdin.isatty() and ask_yes_no("Run the setup wizard now?", True):
+            return cmd_setup(args)
+        info("Run 'tgllm setup' first.")
+        return 1
+    cfg.load()
+    if not cfg.token or not cfg.allowed_users:
+        fail("Config is incomplete (need token and at least one allowed user).")
+        info("Run 'tgllm setup' to fix it.")
+        return 1
+    result = validate_token(cfg.token)
+    if result == "invalid":
+        fail("Telegram rejected the bot token.")
+        info("Run 'tgllm setup' to configure a valid token.")
+        return 1
+    if result is None:
+        info("Cannot reach Telegram to validate the token — starting anyway.")
+    else:
+        ok("Bot token valid (@" + result + ")")
+    try:
+        bot.run(cfg)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except Exception as e:
+        if "token" in str(e).lower():
+            fail("Telegram rejected the bot token.")
+            info("Run 'tgllm setup' to configure a valid token.")
+            return 1
+        raise
+    return 0
+
+
+# ---------- entry point ----------
+
+def _pause():
+    try:
+        input("\nPress Enter to close...")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def interactive_menu(args):
+    """Shown when tgllm is launched with no subcommand (e.g. double-clicked)."""
+    print(c("\ntgllm " + __version__, "bold") + " — chat with your local LLMs from Telegram\n")
+    actions = {"1": cmd_run, "2": cmd_setup, "3": cmd_doctor, "4": cmd_config}
+    labels = [("1", "Start the bot"), ("2", "Setup wizard"),
+              ("3", "Health check (doctor)"), ("4", "Show current config")]
+    while True:
+        for key, label in labels:
+            print("  " + c(key, "cyan") + ") " + label)
+        print("  " + c("q", "cyan") + ") Quit\n")
+        try:
+            choice = input(c("? ", "bold") + "Choice: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if choice in ("q", "quit", "exit"):
+            return 0
+        if choice in actions:
+            try:
+                result = actions[choice](args)
+            except ConfigError as e:
+                fail(str(e))
+                info("Fix or delete the config file, then run setup again.")
+                _pause()
+                return 1
+            except Exception:
+                traceback.print_exc()
+                fail("Something went wrong — see the error above.")
+                _pause()
+                return 1
+            if choice == "1":  # run blocks until stopped; pause so the window stays open
+                _pause()
+                return result or 0
+            print()
+        else:
+            print("Unknown choice.\n")
+
+
+def main(argv=None):
+    _init_color()
+    parser = argparse.ArgumentParser(
+        prog="tgllm",
+        description="Chat with your local LLMs from Telegram.")
+    parser.add_argument("--version", action="version", version="tgllm " + __version__)
+    parser.add_argument("--config", help="Path to config file (default: per-user config dir)")
+    sub = parser.add_subparsers(dest="command")
+
+    p_setup = sub.add_parser("setup", help="Interactive setup wizard")
+    p_setup.add_argument("--token", help="Telegram bot token")
+    p_setup.add_argument("--owner-id", nargs="+", help="Allowed Telegram user ID(s)")
+    p_setup.add_argument("--url", help="OpenAI-compatible backend URL")
+    p_setup.add_argument("--model", help="Default model name")
+
+    sub.add_parser("run", help="Start the bot")
+    sub.add_parser("doctor", help="Check config, token, and backend health")
+    sub.add_parser("config", help="Show current configuration")
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        if sys.stdin.isatty():
+            return interactive_menu(args)
+        parser.print_help()
+        return 0
+    handlers = {"setup": cmd_setup, "run": cmd_run, "doctor": cmd_doctor, "config": cmd_config}
+    try:
+        return handlers[args.command](args) or 0
+    except ConfigError as e:
+        fail(str(e))
+        info("Fix or delete the config file, then run 'tgllm setup' again.")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
