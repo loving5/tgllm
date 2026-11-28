@@ -4,15 +4,12 @@ Use your local LLMs from Telegram. It talks to anything with an
 OpenAI-compatible chat API (Ollama, LM Studio, llama.cpp) and gives you a chat
 window on your phone, while the model keeps running on your own machine.
 
-I built it because I wanted to use the models at home from my phone without
-opening ports to the internet or messing around with a web UI.
-
 ## What it does
 
 - Streams replies as they're generated, which matters a lot on slower models
 - Shows the model's reasoning in a collapsed message, if the model supports thinking
 - Lets you set the system prompt, save prompt presets, and switch model, temperature, and thinking mode from the chat itself
-- Keeps your conversation history and settings between restarts
+- Keeps  conversation history and settings between restarts
 - Only responds to Telegram user IDs you've approved
 
 ## Quickstart
