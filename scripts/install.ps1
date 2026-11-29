@@ -278,6 +278,7 @@ function Get-ReleaseWheel {
             if ($actual -ne $expected) {
                 Fail "The downloaded wheel failed its checksum check, so nothing was installed."
             }
+            Write-Ok "Checksum verified"
         }
         Write-Ok "Downloaded $($release.tag_name)"
         return @{ Wheel = $wheel; Dir = $dir }
