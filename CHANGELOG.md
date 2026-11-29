@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added a Windows installer (`scripts/install.ps1`) that puts tgllm in a folder
+  you choose, with its own Python environment, optional PATH entry, and an
+  uninstaller (`scripts/uninstall.ps1`).
+- Wheel and sdist are now attached to releases so the installer can download
+  them.
+
 ## 0.1.0 - 2026-11-29
 
 First public release.

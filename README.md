@@ -10,16 +10,40 @@ or anything else with a compatible endpoint.
 
 You need Python 3.10+ and a model server already running.
 
+### Windows
+
+The installer keeps everything in a folder you pick. No global install, no
+files scattered around the system.
+
+```powershell
+irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | iex
+```
+
+It suggests `%LOCALAPPDATA%\Programs\tgllm` but you can type any path. It also
+offers to add that folder to your PATH so `tgllm` works in any terminal, and to
+run `tgllm setup` at the end. If you'd rather read the script before running
+it, clone the repo and run `scripts\install.ps1` from there.
+
+To remove it later, run `scripts\uninstall.ps1` and point it at the same
+folder. It removes the folder and the PATH entry, and only deletes your config
+if you ask.
+
+### Any platform, with pip
+
 ```
 pip install git+https://github.com/loving5/tgllm.git
 tgllm setup
 tgllm run
 ```
 
-`setup` walks you through it: paste in a bot token from @BotFather, send your
-bot a message so it can pick up your Telegram user ID, then choose your backend
-and a model from whatever's installed. It all goes into a config file, so you
-only do this once.
+Note that pip puts the `tgllm` command in Python's Scripts folder, which on
+Windows is often not on your PATH. If your shell can't find it, run
+`python -m tgllm setup` instead, or use the installer above.
+
+Either way, `setup` asks for a bot token from @BotFather, has you send your bot
+a message so it can pick up your Telegram user ID, then lets you choose your
+backend and a model from whatever's installed. It all goes into a config file,
+so you only do this once.
 
 Running `tgllm` with no arguments opens a small menu instead, which is handy if
 you double-click the exe. To work from source, clone the repo and run
