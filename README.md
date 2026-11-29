@@ -1,7 +1,7 @@
 # tgllm
 
 Chat with your local LLM from Telegram. The model keeps running on your
-machine; the bot is just a way to reach it from your phone.
+machine; the bot is just a way to reach it.
 
 It speaks the OpenAI chat API, so it works with Ollama, LM Studio, llama.cpp,
 or anything else with a compatible endpoint.
