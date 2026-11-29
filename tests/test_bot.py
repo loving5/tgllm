@@ -267,3 +267,189 @@ def test_run_refuses_second_instance(tmp_path):
 
     # the refusal happened before any state was loaded or created
     assert not (tmp_path / "state.json").exists()
+
+
+def test_run_releases_lock_when_polling_fails(monkeypatch, tmp_path):
+    from tgllm.lock import InstanceLock
+
+    class FakeApp:
+        def add_handler(self, *args):
+            pass
+
+        def run_polling(self):
+            raise RuntimeError("boom")
+
+    class FakeBuilder:
+        def token(self, *args):
+            return self
+
+        def post_init(self, *args):
+            return self
+
+        def build(self):
+            return FakeApp()
+
+    monkeypatch.setattr(bot, "ApplicationBuilder", lambda: FakeBuilder())
+    monkeypatch.setattr(bot, "_check_backend", lambda: "fine")
+
+    cfg = _LockedCfg(tmp_path)
+    with pytest.raises(RuntimeError):
+        bot.run(cfg)
+
+    # a later start must not be blocked by a stale lock
+    InstanceLock(cfg.lock_path()).acquire().release()
+
+
+# ---------- command handlers ----------
+
+class _CmdMessage:
+    def __init__(self, text):
+        self.text = text
+        self.replies = []
+
+    async def reply_text(self, text):
+        self.replies.append(text)
+
+
+def _cmd_update(text, user_id=1):
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        message=_CmdMessage(text),
+    )
+
+
+@pytest.fixture
+def bot_state(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1],
+                                                    base_url="http://x"))
+    return state
+
+
+def test_arg_text_handles_newline_after_command():
+    """Regression: /system<newline>prompt used to drop the first words."""
+    assert bot._arg_text(_cmd_update("/system You are a pirate")) == "You are a pirate"
+    assert bot._arg_text(_cmd_update("/system\nYou are a pirate")) == "You are a pirate"
+    assert bot._arg_text(_cmd_update("/system@MyBot\nYou are a pirate")) == "You are a pirate"
+    assert bot._arg_text(_cmd_update("/system")) == ""
+
+
+def test_system_set_show_clear(bot_state):
+    run(bot.system_cmd(_cmd_update("/system You are a pirate"), None))
+    assert bot_state.system_prompt == "You are a pirate"
+
+    show = _cmd_update("/system")
+    run(bot.system_cmd(show, None))
+    assert "You are a pirate" in show.message.replies[0]
+
+    run(bot.system_cmd(_cmd_update("/system clear"), None))
+    assert bot_state.system_prompt == ""
+
+
+def test_preset_save_apply_delete(bot_state):
+    run(bot.preset_cmd(_cmd_update("/preset save coder You write code."), None))
+    assert bot_state.presets["coder"] == "You write code."
+
+    run(bot.preset_cmd(_cmd_update("/preset coder"), None))
+    assert bot_state.system_prompt == "You write code."
+
+    run(bot.preset_cmd(_cmd_update("/preset del coder"), None))
+    assert "coder" not in bot_state.presets
+
+
+def test_temp_validation(bot_state):
+    run(bot.temp_cmd(_cmd_update("/temp 0.7"), None))
+    assert bot_state.temperature == 0.7
+
+    run(bot.temp_cmd(_cmd_update("/temp 3"), None))
+    assert bot_state.temperature == 0.7  # rejected, unchanged
+
+    run(bot.temp_cmd(_cmd_update("/temp default"), None))
+    assert bot_state.temperature is None
+
+
+def test_model_switch_rejects_unknown(bot_state, monkeypatch):
+    monkeypatch.setattr(bot.llm, "list_models", lambda *a, **k: ["model-a"])
+
+    run(bot.model_cmd(_cmd_update("/model model-a"), None))
+    assert bot_state.model == "model-a"
+
+    upd = _cmd_update("/model nope")
+    run(bot.model_cmd(upd, None))
+    assert bot_state.model == "model-a"
+    assert "model-a" in upd.message.replies[0]
+
+
+def test_model_switch_with_empty_backend_list(bot_state, monkeypatch):
+    """No installed models must not leave a dangling 'Installed:' message."""
+    monkeypatch.setattr(bot.llm, "list_models", lambda *a, **k: [])
+    upd = _cmd_update("/model nope")
+    run(bot.model_cmd(upd, None))
+    assert "Installed:" not in upd.message.replies[0]
+    assert "no installed models" in upd.message.replies[0]
+
+
+def test_reset_and_undo(bot_state):
+    bot_state.history = [{"role": "user", "content": "a"},
+                         {"role": "assistant", "content": "b"},
+                         {"role": "user", "content": "c"},
+                         {"role": "assistant", "content": "d"}]
+    run(bot.undo_cmd(_cmd_update("/undo"), None))
+    assert bot_state.history == [{"role": "user", "content": "a"},
+                                 {"role": "assistant", "content": "b"}]
+
+    run(bot.reset_cmd(_cmd_update("/reset"), None))
+    assert bot_state.history == []
+
+
+def test_retry_regenerates_last_turn(bot_state, monkeypatch):
+    bot_state.history = [{"role": "user", "content": "hi"},
+                         {"role": "assistant", "content": "old"}]
+    calls = []
+
+    async def fake_generate(message):
+        calls.append(message)
+
+    monkeypatch.setattr(bot, "_generate_and_reply", fake_generate)
+
+    async def go():
+        monkeypatch.setattr(bot, "_lock", asyncio.Lock())
+        await bot.retry_cmd(_cmd_update("/retry"), None)
+
+    run(go())
+    assert bot_state.history == [{"role": "user", "content": "hi"}]
+    assert len(calls) == 1
+
+
+def test_retry_with_nothing_to_retry(bot_state, monkeypatch):
+    upd = _cmd_update("/retry")
+
+    async def go():
+        monkeypatch.setattr(bot, "_lock", asyncio.Lock())
+        await bot.retry_cmd(upd, None)
+
+    run(go())
+    assert "Nothing to retry" in upd.message.replies[0]
+
+
+def test_generate_sends_system_prompt_and_current_turn(bot_state, monkeypatch):
+    bot_state.system_prompt = "You are terse."
+    bot_state.history = [{"role": "user", "content": "hi"}]
+    captured = {}
+
+    def fake_payload(model, messages, **kwargs):
+        captured["messages"] = messages
+        return {}
+
+    monkeypatch.setattr(bot.llm, "build_payload", fake_payload)
+    monkeypatch.setattr(bot.llm, "stream_chat",
+                        lambda *a, **k: iter([("text", "hello")]))
+    run(bot._generate_and_reply(_FakeReplyMessage()))
+
+    assert captured["messages"] == [
+        {"role": "system", "content": "You are terse."},
+        {"role": "user", "content": "hi"},
+    ]

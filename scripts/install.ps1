@@ -8,6 +8,9 @@
 #   .\install.ps1 [-Destination <path>] [-Yes] [-NoPath] [-Portable] [-NoSetup]
 #                 [-WheelPath <file.whl>]
 #
+# -Destination is used exactly as given. The interactive picker treats your
+# choice as a location and creates a "tgllm" folder inside it.
+#
 # One-liner from the repo:
 #   irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | iex
 
@@ -106,6 +109,16 @@ function Test-FolderHasContent([string]$path) {
            (@(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue).Count -gt 0)
 }
 
+function Get-InstallTarget([string]$location) {
+    # The picker chooses where to install *into*, so keep the app in a folder
+    # named "tgllm" unless the chosen path already ends with that name.
+    # (-Destination skips this and is used verbatim.)
+    $trimmed = $location.Trim().TrimEnd('\', '/')
+    if (-not $trimmed) { return $location }
+    if ((Split-Path -Leaf $trimmed) -ieq "tgllm") { return $trimmed }
+    return Join-Path $trimmed "tgllm"
+}
+
 # ---------- folder picker ----------
 
 function Show-FolderDialog([string]$InitialPath) {
@@ -118,7 +131,7 @@ function Show-FolderDialog([string]$InitialPath) {
     $code = @'
 Add-Type -AssemblyName System.Windows.Forms
 $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-$dlg.Description = "Choose where tgllm should be installed"
+$dlg.Description = "Choose where to create the tgllm folder"
 $dlg.UseDescriptionForTitle = $true
 $dlg.ShowNewFolderButton = $true
 if ($env:TGLLM_INITIAL -and (Test-Path -LiteralPath $env:TGLLM_INITIAL)) { $dlg.SelectedPath = $env:TGLLM_INITIAL }
@@ -156,8 +169,9 @@ function Read-InstallLocation {
         Write-Host ""
         Write-Host "Where should tgllm be installed?" -ForegroundColor White
         Write-Host "  1) $DefaultDest  (suggested)"
-        Write-Host "  2) Browse for a folder..."
-        Write-Host "  3) Type a path..."
+        Write-Host "  2) Browse for a location..."
+        Write-Host "  3) Type a location..."
+        Write-Host "tgllm goes into a folder named 'tgllm' inside the location you pick."
         $answer = Read-Host "Choice [1]"
         $choice = if ([string]::IsNullOrWhiteSpace($answer)) { "1" } else { $answer.Trim() }
 
@@ -167,16 +181,17 @@ function Read-InstallLocation {
             $initial = Split-Path -Parent $DefaultDest
             $picked = Show-FolderDialog $initial
             if (-not $picked) {
-                Write-Note "No folder chosen. Pick an option again."
+                Write-Note "No location chosen. Pick an option again."
                 continue
             }
-            $candidate = $picked
+            $candidate = Get-InstallTarget $picked
         } elseif ($choice -in @("3", "t", "type")) {
-            $typed = Read-Host "Folder path"
+            $typed = Read-Host "Location"
             if ([string]::IsNullOrWhiteSpace($typed)) { continue }
-            $candidate = $typed
+            $candidate = Get-InstallTarget $typed
         } else {
-            $candidate = $choice  # allow typing a path straight at the menu
+            # allow typing a location straight at the menu
+            $candidate = Get-InstallTarget $choice
         }
 
         $resolved = Resolve-Destination $candidate

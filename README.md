@@ -21,11 +21,12 @@ irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | i
 
 The installer asks where to put it: you can take the suggested folder, pick
 "Browse for a folder" to open the Windows folder dialog, or type a path. It
-also offers to add that folder to your PATH so `tgllm` works in any terminal,
-and to run `tgllm setup` at the end. If a tgllm install is already there, it
-asks whether to update it, do a fresh reinstall, or choose somewhere else. If
-you'd rather read the script before running it, clone the repo and run
-`scripts\install.ps1` from there.
+creates a `tgllm` folder inside the location you pick, offers to add that
+folder to your PATH so `tgllm` works in any terminal, and to run `tgllm setup`
+at the end. If a tgllm install is already there, it asks whether to update it,
+do a fresh reinstall, or choose somewhere else. If you'd rather read the
+script before running it, clone the repo and run `scripts\install.ps1` from
+there.
 
 To remove it later, run `scripts\uninstall.ps1` and point it at the same
 folder. It removes the folder and the PATH entry, and only deletes your config

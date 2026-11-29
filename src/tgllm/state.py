@@ -23,12 +23,26 @@ class ChatState:
         try:
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)
-            self.model = data.get("model", self.model)
-            self.system_prompt = data.get("system_prompt", "")
-            self.think = bool(data.get("think", True))
-            self.temperature = data.get("temperature")
+            # Hand-edited or corrupt values must never reach the request: a
+            # string temperature or a numeric system prompt makes backends
+            # fail, and bool("false") would silently mean True.
+            model = data.get("model", self.model)
+            if isinstance(model, str):
+                self.model = model
+            prompt = data.get("system_prompt", "")
+            if isinstance(prompt, str):
+                self.system_prompt = prompt
+            think = data.get("think", self.think)
+            if isinstance(think, bool):
+                self.think = think
+            temperature = data.get("temperature")
+            if temperature is None or (
+                    isinstance(temperature, (int, float))
+                    and not isinstance(temperature, bool)):
+                self.temperature = temperature
             history = data.get("history", [])
-            self.history = history if isinstance(history, list) else []
+            self.history = ([m for m in history if isinstance(m, dict)]
+                            if isinstance(history, list) else [])
             presets = data.get("presets", {})
             self.presets = presets if isinstance(presets, dict) else {}
         except Exception as e:
@@ -66,4 +80,11 @@ class ChatState:
         msgs = []
         if self.system_prompt:
             msgs.append({"role": "system", "content": self.system_prompt})
-        return msgs + self._window()
+        window = self._window()
+        if not window and self.history:
+            # A zero (or negative) limit trims all history, but the turn being
+            # answered must still reach the model.
+            last = self.history[-1]
+            if isinstance(last, dict) and last.get("role") == "user":
+                window = [last]
+        return msgs + window

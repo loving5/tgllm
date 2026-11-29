@@ -1,4 +1,5 @@
 from tgllm.state import ChatState
+import json
 import os
 
 import pytest
@@ -61,15 +62,43 @@ def test_window_never_starts_with_assistant(tmp_path):
     ]
 
 
-def test_zero_history_limit_means_no_history(tmp_path):
+def test_zero_history_limit_keeps_no_history_but_sends_current_turn(tmp_path):
     path = str(tmp_path / "state.json")
     s = ChatState(path, history_limit=0)
     s.history = [{"role": "user", "content": "hi"}]
-    assert s.messages() == []
+    # context is off, but the turn being answered must still be sent
+    assert s.messages() == [{"role": "user", "content": "hi"}]
     s.save()
     s2 = ChatState(path, history_limit=0)
     s2.load()
     assert s2.history == []
+    assert s2.messages() == []
+
+
+def test_load_ignores_wrong_value_types(tmp_path):
+    """Hand-edited state must not push strings/bools into the request."""
+    path = str(tmp_path / "state.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"model": 7, "system_prompt": 5, "think": "false",
+                   "temperature": "hot", "history": ["nope", {"role": "user"}],
+                   "presets": ["x"]}, f)
+    s = ChatState(path)
+    s.load()
+    assert s.model == ""
+    assert s.system_prompt == ""
+    assert s.think is True
+    assert s.temperature is None
+    assert s.history == [{"role": "user"}]
+    assert s.presets == {}
+
+    # valid values are still restored
+    s.think = False
+    s.temperature = 0.5
+    s.system_prompt = "be nice"
+    s.save()
+    s2 = ChatState(path)
+    s2.load()
+    assert (s2.think, s2.temperature, s2.system_prompt) == (False, 0.5, "be nice")
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions only")

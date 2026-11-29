@@ -168,8 +168,13 @@ def _is_allowed(update):
 
 
 def _arg_text(update):
-    """Everything after the command name, preserving newlines."""
-    return update.message.text.partition(" ")[2].strip()
+    """Everything after the command name, preserving newlines.
+
+    Splitting on any whitespace (not just the first space) matters when the
+    prompt starts on the next line: ``/system`` then Shift+Enter then text.
+    """
+    parts = update.message.text.split(maxsplit=1)
+    return parts[1].strip() if len(parts) > 1 else ""
 
 
 def _check_backend():
@@ -285,8 +290,12 @@ async def model_cmd(update, ctx):
         return
     names = llm.list_models(CFG.base_url)
     if names is not None and arg not in names:
-        await update.message.reply_text("Model '" + arg + "' not found. Installed:\n"
-                                        + "\n".join("• " + n for n in names))
+        text = "Model '" + arg + "' not found."
+        if names:
+            text += " Installed:\n" + "\n".join("• " + n for n in names)
+        else:
+            text += " The backend reports no installed models."
+        await update.message.reply_text(text)
         return
     STATE.model = arg
     STATE.save()

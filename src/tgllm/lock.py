@@ -58,7 +58,7 @@ class InstanceLock:
             _lock(fh)
         except OSError:
             fh.close()
-            raise AlreadyRunning(self.path)
+            raise AlreadyRunning(self.path) from None
         self._fh = fh
         return self
 

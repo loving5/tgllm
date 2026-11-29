@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- The Windows installer now creates a folder named `tgllm` inside the location
+  you pick, instead of installing straight into that folder. `-Destination`
+  still takes an exact path, so scripts are unaffected.
+- `/system`, `/preset` and friends now accept a prompt that starts on the next
+  line (`/system` then Shift+Enter). It used to silently drop the first words.
+- A history limit of 0 no longer drops the message being answered from the
+  request; it only turns off earlier context.
+- A hand-edited `state.json` with wrong value types (a string temperature, a
+  numeric system prompt, `"false"` for thinking) falls back to defaults instead
+  of being sent to the backend.
+- `/model <name>` with no installed models no longer prints an empty
+  "Installed:" list.
 - Only one bot instance can run at a time. A lock file next to the config
   (`tgllm.lock`) makes a second `tgllm run` exit with a clear message instead
   of polling the same token. Two instances made Telegram split updates between
