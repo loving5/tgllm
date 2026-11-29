@@ -1,8 +1,40 @@
 import json
+import os
 
 import pytest
 
-from tgllm.config import Config, ConfigError, DEFAULT_BASE_URL
+from tgllm.config import (Config, ConfigError, DEFAULT_BASE_URL,
+                          default_config_path, migrate_legacy_config)
+
+
+def test_default_config_path_is_not_doubled():
+    """Regression: platformdirs appended appauthor=appname, giving
+    %LOCALAPPDATA%\\tgllm\\tgllm\\config.json."""
+    parent = os.path.basename(os.path.dirname(default_config_path()))
+    assert parent.lower() == "tgllm"
+
+
+def test_migrate_legacy_config(tmp_path):
+    legacy_dir = tmp_path / "legacy" / "tgllm"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "config.json").write_text('{"token": "t"}', encoding="utf-8")
+    (legacy_dir / "state.json").write_text('{"history": [1]}', encoding="utf-8")
+
+    new_config = tmp_path / "new" / "tgllm" / "config.json"
+    assert migrate_legacy_config(str(new_config),
+                                 str(legacy_dir / "config.json")) is True
+    assert json.loads(new_config.read_text(encoding="utf-8"))["token"] == "t"
+    new_state = new_config.parent / "state.json"
+    assert json.loads(new_state.read_text(encoding="utf-8"))["history"] == [1]
+
+    # second run is a no-op
+    assert migrate_legacy_config(str(new_config),
+                                 str(legacy_dir / "config.json")) is False
+
+
+def test_migrate_legacy_config_absent(tmp_path):
+    assert migrate_legacy_config(str(tmp_path / "new.json"),
+                                 str(tmp_path / "missing.json")) is False
 
 
 def test_save_with_relative_path(tmp_path, monkeypatch):

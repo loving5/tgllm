@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-11-29
 
-- Added a Windows installer (`scripts/install.ps1`) that puts tgllm in a folder
-  you choose, with its own Python environment, optional PATH entry, and an
-  uninstaller (`scripts/uninstall.ps1`).
-- Wheel and sdist are now attached to releases so the installer can download
+- Windows installer (`scripts/install.ps1`) now asks where to install with a
+  proper picker: suggested folder, native Windows folder dialog, or a typed
+  path. It detects existing installs and offers update, fresh reinstall or a
+  different folder, verifies the downloaded wheel's SHA-256, and handles
+  invalid destinations cleanly. New `-WheelPath` option installs from a local
+  wheel. With `-Yes` it no longer launches the interactive setup wizard.
+- `scripts/uninstall.ps1` warns about portable installs and normalises PATH
+  entries.
+- Fixed the Windows config location: it was being created at the doubled
+  `%LOCALAPPDATA%\tgllm\tgllm\config.json`. It's now
+  `%LOCALAPPDATA%\tgllm\config.json`, and existing config/state files are
+  migrated automatically.
+- Wheel and sdist are attached to releases so the installer can download
   them.
 
 ## 0.1.0 - 2026-11-29

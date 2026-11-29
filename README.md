@@ -19,10 +19,13 @@ files scattered around the system.
 irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | iex
 ```
 
-It suggests `%LOCALAPPDATA%\Programs\tgllm` but you can type any path. It also
-offers to add that folder to your PATH so `tgllm` works in any terminal, and to
-run `tgllm setup` at the end. If you'd rather read the script before running
-it, clone the repo and run `scripts\install.ps1` from there.
+The installer asks where to put it: you can take the suggested folder, pick
+"Browse for a folder" to open the Windows folder dialog, or type a path. It
+also offers to add that folder to your PATH so `tgllm` works in any terminal,
+and to run `tgllm setup` at the end. If a tgllm install is already there, it
+asks whether to update it, do a fresh reinstall, or choose somewhere else. If
+you'd rather read the script before running it, clone the repo and run
+`scripts\install.ps1` from there.
 
 To remove it later, run `scripts\uninstall.ps1` and point it at the same
 folder. It removes the folder and the PATH entry, and only deletes your config
@@ -78,7 +81,7 @@ Type `/` in the chat to see the full list.
 
 Config lives in your user folder rather than the repo:
 
-- Windows: `%APPDATA%\tgllm\config.json`
+- Windows: `%LOCALAPPDATA%\tgllm\config.json`
 - Linux and macOS: `~/.config/tgllm/config.json`
 
 `--config <path>` or `TGLLM_CONFIG` moves it elsewhere. Every setting also has

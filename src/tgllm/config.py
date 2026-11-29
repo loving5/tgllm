@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 
 from platformdirs import user_config_dir
 
@@ -8,8 +9,32 @@ DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_HISTORY_LIMIT = 20
 
 
+def default_config_dir():
+    # appauthor=False avoids the doubled "...\tgllm\tgllm" directory that
+    # platformdirs creates on Windows when appauthor defaults to appname.
+    return user_config_dir(APP_NAME, appauthor=False)
+
+
 def default_config_path():
-    return os.path.join(user_config_dir(APP_NAME), "config.json")
+    return os.path.join(default_config_dir(), "config.json")
+
+
+def legacy_config_dir():
+    # old layout: %LOCALAPPDATA%\tgllm\tgllm (appauthor == appname)
+    return user_config_dir(APP_NAME, appauthor=APP_NAME)
+
+
+def migrate_legacy_config(new_config_path, legacy_config_path):
+    """Copy config/state from the old doubled-directory layout, if present."""
+    if os.path.exists(new_config_path) or not os.path.exists(legacy_config_path):
+        return False
+    os.makedirs(os.path.dirname(new_config_path), exist_ok=True)
+    shutil.copy2(legacy_config_path, new_config_path)
+    legacy_state = os.path.join(os.path.dirname(legacy_config_path), "state.json")
+    new_state = os.path.join(os.path.dirname(new_config_path), "state.json")
+    if os.path.exists(legacy_state) and not os.path.exists(new_state):
+        shutil.copy2(legacy_state, new_state)
+    return True
 
 
 class ConfigError(Exception):
@@ -36,6 +61,10 @@ class Config:
         Raises ConfigError if the file exists but is unreadable or malformed.
         """
         existed = self.exists()
+        if not existed and self.path == default_config_path():
+            migrate_legacy_config(self.path,
+                                  os.path.join(legacy_config_dir(), "config.json"))
+            existed = self.exists()
         if existed:
             try:
                 with open(self.path, encoding="utf-8") as f:

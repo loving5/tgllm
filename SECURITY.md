@@ -34,7 +34,7 @@ deleting the message or commit that leaked it is not enough.
 ## What the bot stores, and where
 
 - The bot token, allowed user IDs, backend URL and model name are stored in
-  the config file (`%APPDATA%\tgllm\config.json` on Windows,
+  the config file (`%LOCALAPPDATA%\tgllm\config.json` on Windows,
   `~/.config/tgllm/config.json` elsewhere). On POSIX systems the file is
   created with owner-only permissions.
 - Conversation history, the system prompt and presets are stored in

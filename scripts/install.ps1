@@ -6,9 +6,10 @@
 #
 # Usage:
 #   .\install.ps1 [-Destination <path>] [-Yes] [-NoPath] [-Portable] [-NoSetup]
+#                 [-WheelPath <file.whl>]
 #
 # One-liner from the repo:
-#   iwr -useb https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/install.ps1 | iex
 
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -16,23 +17,31 @@ param(
     [switch]$Yes,
     [switch]$NoPath,
     [switch]$Portable,
-    [switch]$NoSetup
+    [switch]$NoSetup,
+    [string]$WheelPath
 )
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-# true when run via -File (a real script); false when piped through iex,
-# where "exit" would close the caller's terminal window
+# true when run via -File; false when piped through iex, where "exit" would
+# close the caller's terminal window
 $script:IsFile = [bool]$PSCommandPath
+$script:AutoYes = [bool]$Yes
 
 $Repo = "loving5/tgllm"
 $DefaultDest = Join-Path $env:LOCALAPPDATA "Programs\tgllm"
-$script:AutoYes = [bool]$Yes
 
 function Write-Step([string]$msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 function Write-Ok([string]$msg) { Write-Host "[ok] $msg" -ForegroundColor Green }
 function Write-Note([string]$msg) { Write-Host "[!] $msg" -ForegroundColor Yellow }
+
+function Fail([string]$msg) {
+    Write-Host ""
+    Write-Host $msg -ForegroundColor Red
+    if ($script:IsFile) { exit 1 }
+    throw "tgllm install failed: $msg"
+}
 
 function Ask-YesNo([string]$Question, [bool]$Default = $true) {
     if ($script:AutoYes) {
@@ -45,35 +54,22 @@ function Ask-YesNo([string]$Question, [bool]$Default = $true) {
     return $answer.Trim().ToLower().StartsWith("y")
 }
 
-function Resolve-FullPath([string]$path) {
-    $expanded = [Environment]::ExpandEnvironmentVariables($path.Trim().Trim('"'))
-    return [IO.Path]::GetFullPath($expanded)
-}
-
-function Get-PythonInfo {
-    $attempts = @()
-    if (Get-Command python -ErrorAction SilentlyContinue) { $attempts += "python" }
-    if (Get-Command py -ErrorAction SilentlyContinue) { $attempts += "py -3" }
-    $probe = "import sys,json;print(json.dumps({'exe':sys.executable,'ok':sys.version_info>=(3,10)}))"
-    foreach ($cmd in $attempts) {
-        try {
-            $raw = Invoke-Expression "$cmd -c `"$probe`"" 2>$null
-            if (-not $raw) { continue }
-            $info = ($raw | Select-Object -Last 1) | ConvertFrom-Json
-            if ($info.ok) { return $info }
-        } catch { }
-    }
-    return $null
-}
-
 function Get-UserPath {
     return [Environment]::GetEnvironmentVariable("Path", "User")
 }
 
+function Normalize-PathEntry([string]$entry) {
+    return $entry.Trim().TrimEnd('\', '/').Replace('/', '\').ToLowerInvariant()
+}
+
 function Test-PathEntry([string]$userPath, [string]$folder) {
     if (-not $userPath) { return $false }
-    return ($userPath -split ';' | Where-Object { $_ -ne '' } |
-        Where-Object { $_.TrimEnd('\') -ieq $folder.TrimEnd('\') }).Count -gt 0
+    $target = Normalize-PathEntry $folder
+    $entries = $userPath -split ';' | Where-Object { $_ -ne '' }
+    foreach ($entry in $entries) {
+        if ((Normalize-PathEntry $entry) -eq $target) { return $true }
+    }
+    return $false
 }
 
 function Add-UserPath([string]$folder) {
@@ -86,32 +82,254 @@ function Add-UserPath([string]$folder) {
     return $true
 }
 
-# ---------- destination ----------
+function Resolve-Destination([string]$path) {
+    $expanded = [Environment]::ExpandEnvironmentVariables($path.Trim().Trim('"'))
+    try {
+        $resolved = [IO.Path]::GetFullPath($expanded)
+    } catch {
+        Write-Note "That path isn't valid: $($_.Exception.Message)"
+        return $null
+    }
+    if (Test-Path -LiteralPath $resolved -PathType Leaf) {
+        Write-Note "That's a file, not a folder."
+        return $null
+    }
+    if ($resolved -eq [IO.Path]::GetPathRoot($resolved)) {
+        Write-Note "Pick a folder, not a drive root."
+        return $null
+    }
+    return $resolved
+}
+
+function Test-FolderHasContent([string]$path) {
+    return (Test-Path -LiteralPath $path) -and
+           (@(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue).Count -gt 0)
+}
+
+# ---------- folder picker ----------
+
+function Show-FolderDialog([string]$InitialPath) {
+    # Opens the native Windows folder dialog in a separate STA process,
+    # because pwsh 7 runs MTA by default.
+    if ($env:TGLLM_NO_GUI) { return $null }
+    if (-not [Environment]::UserInteractive) { return $null }
+
+    $outFile = Join-Path ([IO.Path]::GetTempPath()) ("tgllm-dir-" + [guid]::NewGuid().ToString("N") + ".txt")
+    $code = @'
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = "Choose where tgllm should be installed"
+$dlg.UseDescriptionForTitle = $true
+$dlg.ShowNewFolderButton = $true
+if ($env:TGLLM_INITIAL -and (Test-Path -LiteralPath $env:TGLLM_INITIAL)) { $dlg.SelectedPath = $env:TGLLM_INITIAL }
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [IO.File]::WriteAllText($env:TGLLM_OUTFILE, $dlg.SelectedPath)
+}
+'@
+
+    $oldInitial = $env:TGLLM_INITIAL
+    $oldOut = $env:TGLLM_OUTFILE
+    $env:TGLLM_INITIAL = $InitialPath
+    $env:TGLLM_OUTFILE = $outFile
+    try {
+        $hostExe = (Get-Process -Id $PID).Path
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
+        Start-Process -FilePath $hostExe `
+            -ArgumentList "-NoProfile", "-STA", "-EncodedCommand", $encoded `
+            -Wait -WindowStyle Hidden
+        if (Test-Path -LiteralPath $outFile) {
+            $picked = (Get-Content -LiteralPath $outFile -Raw).Trim()
+            if ($picked) { return $picked }
+        }
+    } catch {
+        Write-Note "Couldn't open the folder dialog: $($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+        $env:TGLLM_INITIAL = $oldInitial
+        $env:TGLLM_OUTFILE = $oldOut
+    }
+    return $null
+}
+
+function Read-InstallLocation {
+    while ($true) {
+        Write-Host ""
+        Write-Host "Where should tgllm be installed?" -ForegroundColor White
+        Write-Host "  1) $DefaultDest  (suggested)"
+        Write-Host "  2) Browse for a folder..."
+        Write-Host "  3) Type a path..."
+        $answer = Read-Host "Choice [1]"
+        $choice = if ([string]::IsNullOrWhiteSpace($answer)) { "1" } else { $answer.Trim() }
+
+        if ($choice -eq "1") {
+            $candidate = $DefaultDest
+        } elseif ($choice -in @("2", "b", "browse")) {
+            $initial = Split-Path -Parent $DefaultDest
+            $picked = Show-FolderDialog $initial
+            if (-not $picked) {
+                Write-Note "No folder chosen. Pick an option again."
+                continue
+            }
+            $candidate = $picked
+        } elseif ($choice -in @("3", "t", "type")) {
+            $typed = Read-Host "Folder path"
+            if ([string]::IsNullOrWhiteSpace($typed)) { continue }
+            $candidate = $typed
+        } else {
+            $candidate = $choice  # allow typing a path straight at the menu
+        }
+
+        $resolved = Resolve-Destination $candidate
+        if ($resolved) { return $resolved }
+    }
+}
+
+# ---------- existing install ----------
+
+function Test-ExistingInstall([string]$dest) {
+    return (Test-Path -LiteralPath (Join-Path $dest "tgllm.cmd")) -or
+           (Test-Path -LiteralPath (Join-Path $dest ".venv\Scripts\python.exe"))
+}
+
+function Read-ExistingAction {
+    if ($script:AutoYes) { return "update" }
+    Write-Host ""
+    Write-Host "tgllm is already installed in this folder." -ForegroundColor White
+    Write-Host "  1) Update to the latest version (keeps config and history)"
+    Write-Host "  2) Fresh reinstall (rebuilds the environment, keeps config)"
+    Write-Host "  3) Choose a different folder"
+    Write-Host "  4) Cancel"
+    while ($true) {
+        $answer = Read-Host "Choice [1]"
+        switch (($answer.Trim())) {
+            "" { return "update" }
+            "1" { return "update" }
+            "2" { return "reinstall" }
+            "3" { return "different" }
+            "4" { return "cancel" }
+            default { Write-Note "Enter 1, 2, 3 or 4." }
+        }
+    }
+}
+
+# ---------- python ----------
+
+function Get-PythonInfo {
+    $probe = "import sys,json;print(json.dumps({'exe':sys.executable,'ok':sys.version_info>=(3,10)}))"
+    $candidates = @(
+        @{ Exe = "python"; Extra = @() },
+        @{ Exe = "py"; Extra = @("-3") }
+    )
+    foreach ($candidate in $candidates) {
+        if (-not (Get-Command $candidate.Exe -ErrorAction SilentlyContinue)) { continue }
+        try {
+            $argList = @($candidate.Extra) + @("-c", $probe)
+            $raw = & $candidate.Exe @argList 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $raw) { continue }
+            $info = ($raw | Select-Object -Last 1) | ConvertFrom-Json
+            if ($info.ok) { return $info }
+        } catch { }
+    }
+    return $null
+}
+
+function Ensure-Venv([string]$PythonExe, [string]$Dest, [bool]$Fresh) {
+    $venvDir = Join-Path $Dest ".venv"
+    $venvPython = Join-Path $venvDir "Scripts\python.exe"
+
+    if ($Fresh -and (Test-Path -LiteralPath $venvDir)) {
+        Remove-Item -LiteralPath $venvDir -Recurse -Force
+    }
+    if (-not $Fresh -and (Test-Path -LiteralPath $venvPython)) {
+        & $venvPython -c "print('ok')" *> $null
+        if ($LASTEXITCODE -eq 0) { return $venvPython }
+        Write-Note "The existing environment looks broken; rebuilding it."
+        Remove-Item -LiteralPath $venvDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    Write-Step "Creating a private Python environment"
+    & $PythonExe -m venv $venvDir
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $venvPython)) {
+        Fail "Could not create the virtual environment in $venvDir"
+    }
+    return $venvPython
+}
+
+function Get-ReleaseWheel {
+    try {
+        $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$Repo/releases/latest" `
+            -Headers @{ "User-Agent" = "tgllm-installer"; "Accept" = "application/vnd.github+json" }
+    } catch {
+        Write-Note "Could not reach the GitHub releases API: $($_.Exception.Message)"
+        return $null
+    }
+    $asset = $release.assets | Where-Object { $_.name -like "tgllm-*.whl" } | Select-Object -First 1
+    if (-not $asset) { return $null }
+
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ("tgllm-install-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $wheel = Join-Path $dir $asset.name
+    try {
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $wheel -UseBasicParsing
+        if ($asset.digest -and $asset.digest.StartsWith("sha256:")) {
+            $expected = $asset.digest.Substring(7).ToLowerInvariant()
+            $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) {
+                Fail "The downloaded wheel failed its checksum check, so nothing was installed."
+            }
+        }
+        Write-Ok "Downloaded $($release.tag_name)"
+        return @{ Wheel = $wheel; Dir = $dir }
+    } catch {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+# ---------- banner ----------
 
 Write-Step "tgllm installer"
 
+# ---------- destination ----------
+
 if ($Destination) {
-    $dest = Resolve-FullPath $Destination
+    $dest = Resolve-Destination $Destination
+    if (-not $dest) { Fail "The destination given with -Destination isn't usable: $Destination" }
+    $destFromArgument = $true
 } elseif ($script:AutoYes) {
-    $dest = Resolve-FullPath $DefaultDest
+    $dest = [IO.Path]::GetFullPath($DefaultDest)
+    $destFromArgument = $true
 } else {
-    while ($true) {
-        $answer = Read-Host "Install location [$DefaultDest]"
-        $dest = if ([string]::IsNullOrWhiteSpace($answer)) {
-            Resolve-FullPath $DefaultDest
-        } else {
-            Resolve-FullPath $answer
-        }
-        if (Test-Path -LiteralPath $dest -PathType Leaf) {
-            Write-Note "That path is a file, not a folder."
+    $dest = Read-InstallLocation
+    $destFromArgument = $false
+}
+
+$fresh = $false
+while ($true) {
+    if (Test-ExistingInstall $dest) {
+        $action = Read-ExistingAction
+        if ($action -eq "update") {
+            Write-Ok "Updating the existing install"
+            break
+        } elseif ($action -eq "reinstall") {
+            Write-Ok "Doing a fresh reinstall"
+            $fresh = $true
+            break
+        } elseif ($action -eq "different") {
+            $dest = Read-InstallLocation
+            $destFromArgument = $false
             continue
+        } else {
+            Write-Host "Cancelled."
+            return
         }
-        if ((Test-Path -LiteralPath $dest) -and
-            (@(Get-ChildItem -LiteralPath $dest -Force -ErrorAction SilentlyContinue).Count -gt 0)) {
-            if (-not (Ask-YesNo "Folder '$dest' is not empty. Install into it anyway?" $false)) {
-                continue
-            }
-        }
+    } elseif (Test-FolderHasContent $dest) {
+        if ($script:AutoYes) { break }
+        if (Ask-YesNo "Folder '$dest' is not empty. Use it anyway?" $false) { break }
+        if ($destFromArgument) { Fail "The destination given with -Destination is not empty: $Destination" }
+        $dest = Read-InstallLocation
+    } else {
         break
     }
 }
@@ -125,58 +343,42 @@ Write-Ok "Install folder: $dest"
 Write-Step "Looking for Python 3.10 or newer"
 $python = Get-PythonInfo
 if (-not $python) {
-    Write-Host ""
-    Write-Host "Python 3.10+ was not found." -ForegroundColor Red
-    Write-Host "Install it from https://www.python.org/downloads/ (tick 'Add python.exe to PATH'),"
-    Write-Host "then run this installer again."
-    if ($script:IsFile) { exit 1 } else { return }
+    Fail ("Python 3.10+ was not found. Install it from https://www.python.org/downloads/ " +
+          "(tick 'Add python.exe to PATH'), then run this installer again.")
 }
 Write-Ok "Using Python: $($python.exe)"
 
-# ---------- venv + tgllm ----------
+# ---------- environment ----------
 
-$venvDir = Join-Path $dest ".venv"
-$venvPython = Join-Path $venvDir "Scripts\python.exe"
+$venvPython = Ensure-Venv -PythonExe $python.exe -Dest $dest -Fresh $fresh
+Write-Ok "Environment: $(Join-Path $dest '.venv')"
 
-if (-not (Test-Path -LiteralPath $venvPython)) {
-    Write-Step "Creating a private Python environment"
-    & $python.exe -m venv $venvDir
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $venvPython)) {
-        Write-Host "Could not create the virtual environment in $venvDir" -ForegroundColor Red
-        if ($script:IsFile) { exit 1 } else { return }
+# ---------- tgllm ----------
+
+Write-Step "Installing tgllm"
+if ($WheelPath) {
+    if (-not (Test-Path -LiteralPath $WheelPath -PathType Leaf)) {
+        Fail "The wheel given with -WheelPath doesn't exist: $WheelPath"
     }
-}
-Write-Ok "Environment: $venvDir"
-
-Write-Step "Downloading tgllm"
-$installTarget = $null
-try {
-    $release = Invoke-RestMethod `
-        -Uri "https://api.github.com/repos/$Repo/releases/latest" `
-        -Headers @{ "User-Agent" = "tgllm-installer"; "Accept" = "application/vnd.github+json" }
-    $asset = $release.assets | Where-Object { $_.name -like "tgllm-*.whl" } | Select-Object -First 1
-    if ($asset) {
-        $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("tgllm-install-" + [guid]::NewGuid().ToString("N"))
-        New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
-        $wheel = Join-Path $tmpDir $asset.name
-        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $wheel -UseBasicParsing
-        $installTarget = $wheel
-        Write-Ok "Release $($release.tag_name)"
-    }
-} catch {
-    Write-Note "Could not reach the GitHub releases API: $($_.Exception.Message)"
-}
-
-if ($installTarget) {
-    & $venvPython -m pip install --no-cache-dir --disable-pip-version-check $installTarget
-    Remove-Item -LiteralPath (Split-Path -Parent $installTarget) -Recurse -Force -ErrorAction SilentlyContinue
+    $download = @{ Wheel = (Resolve-Path -LiteralPath $WheelPath).Path; Dir = $null }
+    Write-Ok "Using local wheel: $($download.Wheel)"
 } else {
-    Write-Step "Falling back to installing from git"
-    & $venvPython -m pip install --no-cache-dir --disable-pip-version-check "git+https://github.com/$Repo.git"
+    $download = Get-ReleaseWheel
 }
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Installing tgllm failed. See the pip output above." -ForegroundColor Red
-    if ($script:IsFile) { exit 1 } else { return }
+try {
+    if ($download) {
+        & $venvPython -m pip install --no-cache-dir --disable-pip-version-check $download.Wheel
+    } else {
+        Write-Note "Falling back to installing from git"
+        & $venvPython -m pip install --no-cache-dir --disable-pip-version-check "git+https://github.com/$Repo.git"
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Fail "Installing tgllm failed. See the pip output above."
+    }
+} finally {
+    if ($download -and $download.Dir) {
+        Remove-Item -LiteralPath $download.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 Write-Ok "tgllm installed"
 
@@ -192,16 +394,16 @@ Write-Ok "Launcher: $shim"
 # ---------- PATH ----------
 
 $addedToPath = $false
-if (-not $NoPath -and -not (Test-PathEntry (Get-UserPath) $dest)) {
-    if (Ask-YesNo "Add '$dest' to your user PATH so 'tgllm' works anywhere?" $true) {
-        $addedToPath = Add-UserPath $dest
-        if ($addedToPath) {
+if (-not $NoPath) {
+    if (Test-PathEntry (Get-UserPath) $dest) {
+        Write-Ok "Already on your PATH"
+    } elseif (Ask-YesNo "Add '$dest' to your user PATH so 'tgllm' works anywhere?" $true) {
+        if (Add-UserPath $dest) {
             $env:PATH = "$dest;$env:PATH"
+            $addedToPath = $true
             Write-Ok "Added to your user PATH (open a new terminal to keep it)"
         }
     }
-} elseif (Test-PathEntry (Get-UserPath) $dest) {
-    Write-Ok "Already on your PATH"
 }
 
 # ---------- done ----------
@@ -212,7 +414,7 @@ Write-Host "    Folder:     $dest"
 if ($Portable) {
     Write-Host "    Config:     $(Join-Path $dest 'config.json') (portable mode)"
 } else {
-    Write-Host "    Config:     $env:APPDATA\tgllm\config.json"
+    Write-Host "    Config:     $env:LOCALAPPDATA\tgllm\config.json"
 }
 if ($addedToPath) {
     Write-Host "    Command:    tgllm  (available in a new terminal)"
@@ -222,8 +424,10 @@ if ($addedToPath) {
 Write-Host "    Uninstall:  .\scripts\uninstall.ps1 -Destination `"$dest`""
 Write-Host ""
 
-if (-not $NoSetup) {
+if (-not $NoSetup -and -not $script:AutoYes) {
     if (Ask-YesNo "Run 'tgllm setup' now?" $true) {
         & $shim setup
     }
+} elseif (-not $NoSetup) {
+    Write-Note "Skipped the setup prompt (-Yes). Run 'tgllm setup' when you're ready."
 }

@@ -1,7 +1,7 @@
 # tgllm uninstaller.
 #
 # Removes an install created by install.ps1: the folder, and the PATH entry if
-# one was added. Your config and chat history in %APPDATA%\tgllm are kept
+# one was added. Your config and chat history in %LOCALAPPDATA%\tgllm are kept
 # unless you ask for them to be removed too.
 #
 # Usage:
@@ -35,11 +35,16 @@ function Get-UserPath {
 
 function Remove-UserPath([string]$userPath, [string]$folder) {
     if (-not $userPath) { return $null }
+    $target = Normalize-PathEntry $folder
     $parts = @($userPath -split ';' | Where-Object { $_ -ne '' })
-    $kept = @($parts | Where-Object { $_.TrimEnd('\') -ine $folder.TrimEnd('\') })
+    $kept = @($parts | Where-Object { (Normalize-PathEntry $_) -ne $target })
     if ($kept.Count -eq $parts.Count) { return $null }
     [Environment]::SetEnvironmentVariable("Path", ($kept -join ';'), "User")
     return $true
+}
+
+function Normalize-PathEntry([string]$entry) {
+    return $entry.Trim().TrimEnd('\', '/').Replace('/', '\').ToLowerInvariant()
 }
 
 Write-Step "tgllm uninstaller"
@@ -63,6 +68,11 @@ if (-not (Test-Path -LiteralPath $shim)) {
     if (-not (Confirm-Yes "Remove it anyway?")) { return }
 }
 
+$portableConfig = Join-Path $dest "config.json"
+if (Test-Path -LiteralPath $portableConfig) {
+    Write-Note "This looks like a portable install: removing the folder also removes config.json and chat history inside it."
+}
+
 if (-not (Confirm-Yes "Remove '$dest' and its PATH entry?")) {
     Write-Host "Cancelled."
     return
@@ -75,15 +85,17 @@ if ($removedPath) { Write-Ok "Removed from your user PATH" } else { Write-Note "
 Remove-Item -LiteralPath $dest -Recurse -Force
 Write-Ok "Removed $dest"
 
-$configDir = Join-Path $env:APPDATA "tgllm"
+$configDir = Join-Path $env:LOCALAPPDATA "tgllm"
 $removeConfig = [bool]$RemoveConfig
-if (-not $removeConfig -and (Test-Path -LiteralPath $configDir)) {
+if (-not $removeConfig -and -not (Test-Path -LiteralPath $portableConfig) -and
+    (Test-Path -LiteralPath $configDir)) {
     $removeConfig = Confirm-Yes "Also delete your config and chat history in $configDir?"
 }
-if ($removeConfig -and (Test-Path -LiteralPath $configDir)) {
+if ($removeConfig -and (Test-Path -LiteralPath $configDir) -and
+    -not (Test-Path -LiteralPath $portableConfig)) {
     Remove-Item -LiteralPath $configDir -Recurse -Force
     Write-Ok "Removed $configDir"
-} elseif (Test-Path -LiteralPath $configDir) {
+} elseif ((Test-Path -LiteralPath $configDir) -and -not (Test-Path -LiteralPath $portableConfig)) {
     Write-Note "Kept your config and history in $configDir"
 }
 
