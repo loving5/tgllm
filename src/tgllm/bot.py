@@ -333,8 +333,14 @@ async def users_cmd(update, ctx):
     arg = _arg_text(update).lower()
     if not arg:
         lines = ["Allowed users:"] + ["• " + str(u) for u in CFG.allowed_users]
-        await update.message.reply_text("\n".join(lines)
-                                        + "\n\nUsage: /users add <id> or /users remove <id>")
+        if update.effective_user.id == CFG.allowed_users[0]:
+            lines.append("\nUsage: /users add <id> or /users remove <id>")
+        else:
+            lines.append("\nOnly the bot owner can change this list.")
+        await update.message.reply_text("\n".join(lines))
+        return
+    if update.effective_user.id != CFG.allowed_users[0]:
+        await update.message.reply_text("Only the bot owner can change the user list.")
         return
     parts = arg.split()
     if len(parts) == 2 and parts[0] in ("add", "remove") and parts[1].lstrip("-").isdigit():
@@ -349,6 +355,9 @@ async def users_cmd(update, ctx):
         else:
             if len(CFG.allowed_users) <= 1:
                 await update.message.reply_text("Cannot remove the last allowed user.")
+            elif uid == CFG.allowed_users[0]:
+                await update.message.reply_text(
+                    "You can't remove yourself. Remove other users, or edit the config file.")
             elif uid in CFG.allowed_users:
                 CFG.allowed_users.remove(uid)
                 CFG.save()

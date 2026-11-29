@@ -124,6 +124,12 @@ def wait_for_user_message(token, timeout=120):
 
 def cmd_setup(args):
     cfg = Config(args.config)
+    # re-running setup should prefill from the existing config
+    if cfg.exists():
+        try:
+            cfg.load()
+        except ConfigError:
+            pass  # broken config: the wizard is exactly how you replace it
     # these attrs only exist when argparse parsed the setup subcommand
     arg_token = getattr(args, "token", None)
     arg_owner_ids = getattr(args, "owner_id", None)
@@ -149,7 +155,10 @@ def cmd_setup(args):
         print("Create a bot with @BotFather on Telegram if you haven't yet:")
         print("  https://t.me/BotFather → /newbot → copy the token it gives you.\n")
         while True:
-            token = ask("Bot token", default=legacy.get("token") or cfg.token or None, secret=True)
+            if cfg.token and ask_yes_no("Keep the saved bot token?", True):
+                token = cfg.token
+            else:
+                token = ask("Bot token", secret=True)
             if not token:
                 continue
             print("Validating token...")
@@ -168,6 +177,10 @@ def cmd_setup(args):
     # --- allowed users ---
     if arg_owner_ids:
         cfg.allowed_users = [int(i) for i in arg_owner_ids]
+    elif cfg.allowed_users and ask_yes_no(
+            "Keep the existing allowed users ("
+            + ", ".join(str(u) for u in cfg.allowed_users) + ")?", True):
+        pass
     else:
         cfg.allowed_users = []
         legacy_id = legacy.get("owner_id")
@@ -277,33 +290,40 @@ def cmd_doctor(args):
     ok("Config file: " + cfg.path)
     cfg.load()
 
+    failures = 0
+
+    def bad(msg):
+        nonlocal failures
+        failures += 1
+        fail(msg)
+
     if not cfg.token:
-        fail("No bot token configured — run 'tgllm setup'.")
+        bad("No bot token configured — run 'tgllm setup'.")
     else:
         result = validate_token(cfg.token)
         if result == "invalid":
-            fail("Bot token is invalid (Telegram rejected it).")
+            bad("Bot token is invalid (Telegram rejected it).")
         elif result is None:
-            fail("Could not validate token (network or Telegram error).")
+            bad("Could not validate token (network or Telegram error).")
         else:
             ok("Bot token valid (@" + result + ")")
 
     if cfg.allowed_users:
         ok("Allowed users: " + ", ".join(str(u) for u in cfg.allowed_users))
     else:
-        fail("No allowed users configured — nobody will be able to use the bot.")
+        bad("No allowed users configured — nobody will be able to use the bot.")
 
     models = llm.list_models(cfg.base_url)
     if models is None:
-        fail("Backend unreachable at " + cfg.base_url)
+        bad("Backend unreachable at " + cfg.base_url)
     else:
         ok("Backend reachable at " + cfg.base_url + " (" + str(len(models)) + " models)")
         if not cfg.model:
-            fail("No default model configured.")
+            bad("No default model configured.")
         elif cfg.model in models:
             ok("Default model installed: " + cfg.model)
         else:
-            fail("Default model '" + cfg.model + "' is not installed on the backend.")
+            bad("Default model '" + cfg.model + "' is not installed on the backend.")
 
     state = cfg.state_path()
     try:
@@ -313,8 +333,8 @@ def cmd_doctor(args):
             pass
         ok("State file location writable: " + state)
     except OSError:
-        fail("Cannot write state file at " + state)
-    return 0
+        bad("Cannot write state file at " + state)
+    return 1 if failures else 0
 
 
 # ---------- config / run ----------

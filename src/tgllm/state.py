@@ -44,6 +44,8 @@ class ChatState:
         }
         with open(self.path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
+        if os.name == "posix":  # history can be sensitive: owner-only
+            os.chmod(self.path, 0o600)
 
     def messages(self):
         msgs = []

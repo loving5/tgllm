@@ -44,7 +44,13 @@ def _stream(base_url, payload):
             data = line[5:].strip()
             if data == "[DONE]":
                 break
-            delta = json.loads(data)["choices"][0].get("delta", {})
+            try:
+                choices = json.loads(data).get("choices") or []
+            except ValueError:
+                continue  # malformed event, skip it rather than dying mid-stream
+            if not choices:
+                continue  # usage-only / keep-alive chunks have no choices
+            delta = choices[0].get("delta") or {}
             if delta.get("reasoning_content"):
                 yield "think", delta["reasoning_content"]
             elif delta.get("content"):

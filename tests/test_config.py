@@ -69,7 +69,7 @@ def test_bad_allowed_users_env_raises(tmp_path, monkeypatch):
 
 def test_masked_token_never_leaks_full_value():
     cfg = Config("unused.json")
-    cfg.token = "SI_SECRET_TOKEN_7MZ2Y4P0"
+    cfg.token = "fake-token-abcdef"
     masked = cfg.masked_token()
     assert masked != cfg.token
     assert cfg.token not in masked

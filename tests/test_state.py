@@ -1,4 +1,7 @@
 from tgllm.state import ChatState
+import os
+
+import pytest
 
 
 def test_state_roundtrip(tmp_path):
@@ -42,3 +45,10 @@ def test_load_missing_file(tmp_path):
     s = ChatState(str(tmp_path / "nope.json"))
     s.load()  # should not raise
     assert s.history == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions only")
+def test_state_file_is_owner_only(tmp_path):
+    path = str(tmp_path / "state.json")
+    ChatState(path).save()
+    assert (os.stat(path).st_mode & 0o777) == 0o600

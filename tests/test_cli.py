@@ -86,6 +86,37 @@ def test_doctor_malformed_config_is_friendly(monkeypatch, tmp_path, capsys):
     assert "Traceback" not in out
 
 
+def test_doctor_exits_nonzero_when_checks_fail(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "token": "whatever", "allowed_users": [1], "model": "m"}), encoding="utf-8")
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", lambda *a, **k: "invalid")
+    monkeypatch.setattr(cli.llm, "list_models", lambda *a, **k: None)
+    assert cli.main(["doctor"]) == 1
+
+
+def test_setup_reuses_existing_config(monkeypatch, tmp_path):
+    """Re-running setup should prefill and keep existing values by default."""
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "token": "fake-token-abcdef",
+        "allowed_users": [5],
+        "base_url": "http://localhost:11434/v1",
+        "model": "model-a",
+    }), encoding="utf-8")
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli.llm, "list_models", two_models)
+    # keep token (default), keep users (default), backend default, model default
+    feed(monkeypatch, ["", "", "", ""])
+    assert cli.main(["setup"]) == 0
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["token"] == "fake-token-abcdef"
+    assert cfg["allowed_users"] == [5]
+    assert cfg["model"] == "model-a"
+
+
 class _TGHandler(BaseHTTPRequestHandler):
     """Fake Telegram getUpdates: one bot-authored update, one real user message."""
 

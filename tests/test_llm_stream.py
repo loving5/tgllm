@@ -109,6 +109,37 @@ def test_stream_chat_handles_multibyte_split_across_writes():
         server.shutdown()
 
 
+class _EmptyChoicesHandler(BaseHTTPRequestHandler):
+    """vLLM/LM Studio send a final usage chunk with empty choices."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        events = [
+            {"choices": [{"delta": {"content": "hi"}}]},
+            {"choices": [], "usage": {"total_tokens": 12}},
+        ]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        for event in events:
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, *args):
+        pass
+
+
+def test_stream_chat_ignores_usage_only_chunks():
+    """Regression: empty choices used to raise IndexError at end of stream."""
+    server = _serve(_EmptyChoicesHandler)
+    try:
+        base_url = "http://127.0.0.1:%d" % server.server_address[1]
+        result = list(llm.stream_chat(base_url, {"model": "m", "messages": []}))
+        assert result == [("text", "hi")], result
+    finally:
+        server.shutdown()
+
+
 def test_build_payload_think_off():
     payload = llm.build_payload("m", [], think=False, temperature=0.5)
     assert payload["reasoning_effort"] == "none"

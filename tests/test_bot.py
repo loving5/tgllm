@@ -135,3 +135,54 @@ def test_package_version_matches_metadata():
     except PackageNotFoundError:
         pytest.skip("tgllm is not installed in this environment")
     assert installed == tgllm.__version__
+
+
+# ---------- owner-only user management ----------
+
+class _Cfg:
+    def __init__(self, users):
+        self.allowed_users = list(users)
+        self.base_url = "http://x"
+        self.saved = 0
+
+    def save(self):
+        self.saved += 1
+
+
+def _users_update(user_id, text):
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        message=SimpleNamespace(text=text, replies=[], reply_text=None),
+    )
+
+
+async def _reply_text(text):
+    _reply_text.last = text
+
+
+def _run_users(monkeypatch, users, actor, text):
+    cfg = _Cfg(users)
+    monkeypatch.setattr(bot, "CFG", cfg)
+    update = _users_update(actor, text)
+    update.message.reply_text = _reply_text
+    run(bot.users_cmd(update, None))
+    return cfg, _reply_text.last
+
+
+def test_non_owner_cannot_change_user_list(monkeypatch):
+    cfg, reply = _run_users(monkeypatch, [1, 2], 2, "/users add 3")
+    assert cfg.allowed_users == [1, 2]
+    assert cfg.saved == 0
+    assert "owner" in reply.lower()
+
+
+def test_owner_can_add_users(monkeypatch):
+    cfg, reply = _run_users(monkeypatch, [1, 2], 1, "/users add 3")
+    assert 3 in cfg.allowed_users
+    assert cfg.saved == 1
+
+
+def test_owner_cannot_remove_self(monkeypatch):
+    cfg, reply = _run_users(monkeypatch, [1, 2], 1, "/users remove 1")
+    assert cfg.allowed_users == [1, 2]
+    assert "can't remove yourself" in reply.lower()
