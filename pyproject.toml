@@ -1,32 +1,47 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "tgllm"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Use your local LLMs from Telegram. Works with Ollama, LM Studio, llama.cpp and any OpenAI-compatible endpoint"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
-keywords = ["telegram", "llm", "ollama", "local-ai", "chatbot"]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "loving5" }]
+keywords = ["telegram", "telegram-bot", "llm", "ollama", "local-ai", "chatbot"]
 classifiers = [
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Communications :: Chat",
 ]
 dependencies = [
-    "python-telegram-bot>=21",
-    "requests>=2.31",
-    "platformdirs>=4",
+    "python-telegram-bot>=21,<23",
+    "requests>=2.31,<3",
+    "platformdirs>=4,<5",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "build>=1"]
+
+[project.urls]
+Homepage = "https://github.com/loving5/tgllm"
+Issues = "https://github.com/loving5/tgllm/issues"
+Changelog = "https://github.com/loving5/tgllm/blob/main/CHANGELOG.md"
 
 [project.scripts]
 tgllm = "tgllm.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "tgllm.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

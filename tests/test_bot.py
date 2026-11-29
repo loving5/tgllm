@@ -1,8 +1,13 @@
 """Tests for bot message-delivery helpers (no Telegram network involved)."""
 
 import asyncio
+from types import SimpleNamespace
+
+import pytest
+from importlib.metadata import PackageNotFoundError, version
 
 from tgllm import bot
+import tgllm
 
 
 class FakeMessage:
@@ -78,3 +83,55 @@ def test_refresh_deletes_superfluous_messages():
     assert len(sent) == 1
     assert extra.deleted is True
     assert sent[0].text == "Request failed: boom"
+
+
+# ---------- command handlers (/start, /help) ----------
+
+class _RecordingMessage:
+    def __init__(self):
+        self.replies = []
+
+    async def reply_text(self, text):
+        self.replies.append(text)
+
+
+def _fake_update(user_id=1):
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        message=_RecordingMessage(),
+    )
+
+
+@pytest.fixture
+def allowed(monkeypatch):
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1], base_url="http://x"))
+
+
+def test_start_sends_intro_and_help(allowed):
+    update = _fake_update()
+    run(bot.start_cmd(update, None))
+    assert len(update.message.replies) == 1
+    assert "Send me a message" in update.message.replies[0]
+    assert "/reset" in update.message.replies[0]
+
+
+def test_help_lists_commands(allowed):
+    update = _fake_update()
+    run(bot.help_cmd(update, None))
+    reply = update.message.replies[0]
+    for command in ("/system", "/model", "/think", "/users", "/settings"):
+        assert command in reply
+
+
+def test_start_is_silent_for_strangers(allowed):
+    update = _fake_update(user_id=999)
+    run(bot.start_cmd(update, None))
+    assert update.message.replies == []
+
+
+def test_package_version_matches_metadata():
+    try:
+        installed = version("tgllm")
+    except PackageNotFoundError:
+        pytest.skip("tgllm is not installed in this environment")
+    assert installed == tgllm.__version__

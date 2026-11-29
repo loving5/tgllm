@@ -141,6 +141,36 @@ def _check_backend():
 
 # ---------- command handlers ----------
 
+HELP_TEXT = (
+    "Just send me a message and I'll pass it to your local model.\n\n"
+    "Commands:\n"
+    "/system - show or set the system prompt\n"
+    "/preset - save and switch prompt presets\n"
+    "/model - list or switch models\n"
+    "/think - toggle thinking on/off\n"
+    "/temp - set temperature\n"
+    "/reset - clear the conversation\n"
+    "/retry - regenerate the last reply\n"
+    "/undo - remove the last exchange\n"
+    "/users - manage allowed users\n"
+    "/settings - show current settings\n"
+    "/ping - check the bot and backend"
+)
+
+
+async def start_cmd(update, ctx):
+    if not _is_allowed(update):
+        return
+    await update.message.reply_text(
+        "Hi! Send me a message and I'll pass it to your local model.\n\n" + HELP_TEXT)
+
+
+async def help_cmd(update, ctx):
+    if not _is_allowed(update):
+        return
+    await update.message.reply_text(HELP_TEXT)
+
+
 async def ping(update, ctx):
     if not _is_allowed(update):
         return
@@ -371,6 +401,8 @@ async def reply(update, ctx):
 
 async def _post_init(app):
     await app.bot.set_my_commands([
+        ("start", "Show a short intro"),
+        ("help", "List commands"),
         ("ping", "Check bot and backend"),
         ("system", "Set / show / clear system prompt"),
         ("preset", "Save / apply / list prompt presets"),
@@ -397,6 +429,8 @@ def run(cfg):
     print("Starting bot...")
     print(_check_backend())
     app = ApplicationBuilder().token(cfg.token).post_init(_post_init).build()
+    app.add_handler(CommandHandler("start", start_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("ping", ping))
     app.add_handler(CommandHandler("system", system_cmd))
     app.add_handler(CommandHandler("preset", preset_cmd))
