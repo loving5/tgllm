@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-11-30
 
 - The Windows installer now creates a folder named `tgllm` inside the location
   you pick, instead of installing straight into that folder. `-Destination`
