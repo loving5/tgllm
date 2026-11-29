@@ -47,15 +47,28 @@ function Normalize-PathEntry([string]$entry) {
     return $entry.Trim().TrimEnd('\', '/').Replace('/', '\').ToLowerInvariant()
 }
 
+function Get-RunningFrom([string]$folder) {
+    # Processes whose executable lives under $folder (e.g. a running bot's
+    # .venv\Scripts\python.exe). The tgllm.lock file is not a signal: it is
+    # left on disk after a normal exit.
+    $prefix = (Normalize-PathEntry $folder) + '\'
+    Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -and
+                       (Normalize-PathEntry $_.ExecutablePath).StartsWith($prefix) } |
+        Select-Object ProcessId, Name
+}
+
 Write-Step "tgllm uninstaller"
 
 if ($Destination) {
-    $dest = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($Destination.Trim().Trim('"')))
+    $raw = $Destination
 } else {
     $answer = Read-Host "Install location [$DefaultDest]"
-    $dest = if ([string]::IsNullOrWhiteSpace($answer)) { $DefaultDest } else { $answer }
-    $dest = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($dest))
+    $raw = if ([string]::IsNullOrWhiteSpace($answer)) { $DefaultDest } else { $answer }
 }
+$expanded = [Environment]::ExpandEnvironmentVariables($raw.Trim().Trim('"'))
+if ($expanded -match '^~($|[\\/])') { $expanded = $HOME + $expanded.Substring(1) }
+$dest = [IO.Path]::GetFullPath($expanded)
 
 if (-not (Test-Path -LiteralPath $dest)) {
     Write-Host "Nothing to remove: '$dest' does not exist." -ForegroundColor Red
@@ -86,17 +99,37 @@ if (-not (Confirm-Yes "Remove '$dest' and its PATH entry?")) {
 }
 if ($PSCmdlet -and -not $PSCmdlet.ShouldProcess($dest, "Remove tgllm")) { return }
 
+# A running bot keeps its .venv files locked; removing would fail halfway.
+$running = Get-RunningFrom $dest
+if ($running) {
+    Write-Note "tgllm is still running from this folder:"
+    $running | ForEach-Object { Write-Host ("    pid {0}  {1}" -f $_.ProcessId, $_.Name) }
+    Write-Note "Stop it first, then run the uninstaller again."
+    if ($script:IsFile) { exit 1 } else { return }
+}
+
 $removedPath = Remove-UserPath (Get-UserPath) $dest
 if ($removedPath) { Write-Ok "Removed from your user PATH" } else { Write-Note "No PATH entry to remove" }
 
-Remove-Item -LiteralPath $dest -Recurse -Force
-Write-Ok "Removed $dest"
+try {
+    Remove-Item -LiteralPath $dest -Recurse -Force
+    Write-Ok "Removed $dest"
+} catch {
+    Write-Note "Could not remove '$dest': $($_.Exception.Message)"
+    Write-Note "If tgllm is running, stop it and run the uninstaller again."
+    if ($script:IsFile) { exit 1 } else { return }
+}
 
 $configDir = Join-Path $env:LOCALAPPDATA "tgllm"
 $removeConfig = [bool]$RemoveConfig
 if (-not $removeConfig -and -not $isPortable -and
     (Test-Path -LiteralPath $configDir)) {
-    $removeConfig = Confirm-Yes "Also delete your config and chat history in $configDir?"
+    if ($script:AutoYes) {
+        # Deleting user data never defaults to yes, even in unattended mode.
+        Write-Note "Kept your config and history in $configDir (pass -RemoveConfig to delete them)"
+    } else {
+        $removeConfig = Confirm-Yes "Also delete your config and chat history in $configDir?"
+    }
 }
 if ($removeConfig -and (Test-Path -LiteralPath $configDir) -and -not $isPortable) {
     Remove-Item -LiteralPath $configDir -Recurse -Force

@@ -86,6 +86,29 @@ def test_doctor_malformed_config_is_friendly(monkeypatch, tmp_path, capsys):
     assert "Traceback" not in out
 
 
+def test_doctor_hints_when_env_set_without_config(monkeypatch, tmp_path, capsys):
+    """TGLLM_* without a config file must not look like it would work."""
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setenv("TGLLM_TOKEN", "faketoken")
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "No config file" in out
+    assert "TGLLM_* environment variables are ignored" in out
+
+
+def test_doctor_no_env_hint_without_vars(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    for key in ("TGLLM_TOKEN", "TGLLM_ALLOWED_USERS", "TGLLM_BASE_URL", "TGLLM_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "TGLLM_* environment" not in out
+
+
 def test_doctor_exits_nonzero_when_checks_fail(monkeypatch, tmp_path):
     cfg_path = tmp_path / "config.json"
     cfg_path.write_text(json.dumps({

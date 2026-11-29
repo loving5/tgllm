@@ -29,8 +29,10 @@ script before running it, clone the repo and run `scripts\install.ps1` from
 there.
 
 To remove it later, run `scripts\uninstall.ps1` and point it at the same
-folder. It removes the folder and the PATH entry, and only deletes your config
-if you ask.
+folder, or use
+`irm https://raw.githubusercontent.com/loving5/tgllm/main/scripts/uninstall.ps1 | iex`.
+It removes the folder and the PATH entry, and only deletes your config if you
+ask.
 
 ### Any platform, with pip
 
@@ -85,9 +87,10 @@ Config lives in your user folder rather than the repo:
 - Windows: `%LOCALAPPDATA%\tgllm\config.json`
 - Linux and macOS: `~/.config/tgllm/config.json`
 
-`--config <path>` or `TGLLM_CONFIG` moves it elsewhere. Most settings also
-have an environment variable: `TGLLM_TOKEN`, `TGLLM_ALLOWED_USERS` (comma
-separated), `TGLLM_BASE_URL`, `TGLLM_MODEL`.
+`--config <path>` or `TGLLM_CONFIG` moves it elsewhere. The config file's
+values can be overridden with environment variables: `TGLLM_TOKEN`,
+`TGLLM_ALLOWED_USERS` (comma separated), `TGLLM_BASE_URL`, `TGLLM_MODEL`. The
+file itself is still required — `tgllm setup` creates it.
 
 ```json
 {

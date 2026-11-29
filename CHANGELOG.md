@@ -4,7 +4,22 @@
 
 - The Windows installer now creates a folder named `tgllm` inside the location
   you pick, instead of installing straight into that folder. `-Destination`
-  still takes an exact path, so scripts are unaffected.
+  still takes an exact path, so scripts are unaffected. Re-picking an existing
+  install folder that isn't named `tgllm` (from before this change) updates it
+  instead of nesting a new `tgllm` folder inside.
+- Installer hardening: the release wheel is downloaded and its checksum
+  verified *before* the Python environment is created, so a failed download
+  leaves nothing behind. If GitHub publishes no checksum, the installer now
+  says so instead of skipping silently. When the release can't be downloaded,
+  installing from git instead asks first, and is refused under `-Yes` (pass
+  `-WheelPath` with a local wheel for offline installs).
+- The uninstaller refuses to remove the install while tgllm is running from
+  it, and under `-Yes` it no longer deletes your config and history unless you
+  pass `-RemoveConfig`.
+- `install.ps1` and `uninstall.ps1` expand `~` in typed paths, and the
+  installer's uninstall hint now works for one-liner (`irm | iex`) users.
+- `tgllm doctor` hints when `TGLLM_*` environment variables are set but no
+  config file exists; the README now says the file is required.
 - `/system`, `/preset` and friends now accept a prompt that starts on the next
   line (`/system` then Shift+Enter). It used to silently drop the first words.
 - A history limit of 0 no longer drops the message being answered from the

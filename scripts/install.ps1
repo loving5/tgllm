@@ -87,6 +87,9 @@ function Add-UserPath([string]$folder) {
 
 function Resolve-Destination([string]$path) {
     $expanded = [Environment]::ExpandEnvironmentVariables($path.Trim().Trim('"'))
+    if ($expanded -match '^~($|[\\/])') {
+        $expanded = $HOME + $expanded.Substring(1)
+    }
     try {
         $resolved = [IO.Path]::GetFullPath($expanded)
     } catch {
@@ -111,11 +114,14 @@ function Test-FolderHasContent([string]$path) {
 
 function Get-InstallTarget([string]$location) {
     # The picker chooses where to install *into*, so keep the app in a folder
-    # named "tgllm" unless the chosen path already ends with that name.
+    # named "tgllm" unless the chosen path already ends with that name or is
+    # already an install (older installs may live in a differently named
+    # folder — re-picking one must update it, not nest a new folder inside).
     # (-Destination skips this and is used verbatim.)
     $trimmed = $location.Trim().TrimEnd('\', '/')
     if (-not $trimmed) { return $location }
     if ((Split-Path -Leaf $trimmed) -ieq "tgllm") { return $trimmed }
+    if (Test-ExistingInstall $trimmed) { return $trimmed }
     return Join-Path $trimmed "tgllm"
 }
 
@@ -270,6 +276,19 @@ function Ensure-Venv([string]$PythonExe, [string]$Dest, [bool]$Fresh) {
     return $venvPython
 }
 
+function Test-WheelChecksum([string]$Wheel, [string]$Digest) {
+    if (-not ($Digest -and $Digest.StartsWith("sha256:"))) {
+        Write-Note "No SHA-256 was published for this wheel; installing without verification."
+        return
+    }
+    $expected = $Digest.Substring(7).ToLowerInvariant()
+    $actual = (Get-FileHash -LiteralPath $Wheel -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        Fail "The downloaded wheel failed its checksum check, so nothing was installed."
+    }
+    Write-Ok "Checksum verified"
+}
+
 function Get-ReleaseWheel {
     try {
         $release = Invoke-RestMethod `
@@ -287,20 +306,38 @@ function Get-ReleaseWheel {
     $wheel = Join-Path $dir $asset.name
     try {
         Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $wheel -UseBasicParsing
-        if ($asset.digest -and $asset.digest.StartsWith("sha256:")) {
-            $expected = $asset.digest.Substring(7).ToLowerInvariant()
-            $actual = (Get-FileHash -LiteralPath $wheel -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($actual -ne $expected) {
-                Fail "The downloaded wheel failed its checksum check, so nothing was installed."
-            }
-            Write-Ok "Checksum verified"
-        }
+        Test-WheelChecksum $wheel $asset.digest
         Write-Ok "Downloaded $($release.tag_name)"
         return @{ Wheel = $wheel; Dir = $dir }
     } catch {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
         throw
     }
+}
+
+function Resolve-WheelSource([string]$LocalWheel) {
+    # Returns @{ Wheel; Dir } for a downloaded/local wheel, or $null when the
+    # user agreed to install from git instead. Fails hard otherwise.
+    if ($LocalWheel) {
+        if (-not (Test-Path -LiteralPath $LocalWheel -PathType Leaf)) {
+            Fail "The wheel given with -WheelPath doesn't exist: $LocalWheel"
+        }
+        $wheel = (Resolve-Path -LiteralPath $LocalWheel).Path
+        Write-Ok "Using local wheel: $wheel"
+        return @{ Wheel = $wheel; Dir = $null }
+    }
+    $download = Get-ReleaseWheel
+    if ($download) { return $download }
+    # Unverified fallback: ask first. -Yes answers the default ("no"), so
+    # automation never silently bypasses the checksum path.
+    $useGit = Ask-YesNo ("Could not download the verified release. " +
+                         "Install from git main instead (no checksum)?") $false
+    if (-not $useGit) {
+        Fail ("Nothing was installed. Try again later, or pass a known-good " +
+              "wheel with -WheelPath.")
+    }
+    Write-Note "Installing from git main without checksum verification."
+    return $null
 }
 
 # ---------- banner ----------
@@ -364,6 +401,13 @@ if (-not $python) {
 }
 Write-Ok "Using Python: $($python.exe)"
 
+# ---------- wheel ----------
+
+# Resolve the wheel before building the environment, so a download or
+# checksum failure leaves nothing behind.
+Write-Step "Getting tgllm"
+$download = Resolve-WheelSource $WheelPath
+
 # ---------- environment ----------
 
 $venvPython = Ensure-Venv -PythonExe $python.exe -Dest $dest -Fresh $fresh
@@ -372,20 +416,10 @@ Write-Ok "Environment: $(Join-Path $dest '.venv')"
 # ---------- tgllm ----------
 
 Write-Step "Installing tgllm"
-if ($WheelPath) {
-    if (-not (Test-Path -LiteralPath $WheelPath -PathType Leaf)) {
-        Fail "The wheel given with -WheelPath doesn't exist: $WheelPath"
-    }
-    $download = @{ Wheel = (Resolve-Path -LiteralPath $WheelPath).Path; Dir = $null }
-    Write-Ok "Using local wheel: $($download.Wheel)"
-} else {
-    $download = Get-ReleaseWheel
-}
 try {
     if ($download) {
         & $venvPython -m pip install --no-cache-dir --disable-pip-version-check $download.Wheel
     } else {
-        Write-Note "Falling back to installing from git"
         & $venvPython -m pip install --no-cache-dir --disable-pip-version-check "git+https://github.com/$Repo.git"
     }
     if ($LASTEXITCODE -ne 0) {
@@ -437,7 +471,8 @@ if ($addedToPath) {
 } else {
     Write-Host "    Command:    $shim"
 }
-Write-Host "    Uninstall:  .\scripts\uninstall.ps1 -Destination `"$dest`""
+Write-Host "    Uninstall:  irm https://raw.githubusercontent.com/$Repo/main/scripts/uninstall.ps1 | iex"
+Write-Host "                (enter the tgllm folder when asked; from a clone: .\scripts\uninstall.ps1 -Destination `"$dest`")"
 Write-Host ""
 
 if (-not $NoSetup -and -not $script:AutoYes) {

@@ -321,6 +321,9 @@ def cmd_doctor(args):
 
     if not cfg.exists():
         fail("No config file found at " + cfg.path)
+        if any(os.environ.get(k) for k in
+               ("TGLLM_TOKEN", "TGLLM_ALLOWED_USERS", "TGLLM_BASE_URL", "TGLLM_MODEL")):
+            info("TGLLM_* environment variables are ignored without a config file.")
         info("Run 'tgllm setup' to create one.")
         return 1
     ok("Config file: " + cfg.path)
