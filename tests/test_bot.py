@@ -85,6 +85,47 @@ def test_refresh_deletes_superfluous_messages():
     assert sent[0].text == "Request failed: boom"
 
 
+def test_refresh_chunks_by_utf16_units():
+    """Telegram counts UTF-16 units, so emoji take two: 3000 emoji = 6000."""
+    reply = FakeReplyTo()
+    sent = [FakeMessage("…")]
+    text = "😀" * 3000
+    run(bot._refresh_messages(sent, reply, text))
+    assert len(sent) > 1
+    assert all(len(m.text.encode("utf-16-le")) // 2 <= bot.MSG_LIMIT for m in sent)
+    assert "".join(m.text for m in sent) == text
+
+
+class _FakeChat:
+    async def send_action(self, *args, **kwargs):
+        pass
+
+
+class _FakeReplyMessage:
+    def __init__(self):
+        self.chat = _FakeChat()
+        self.replies = []
+
+    async def reply_text(self, text):
+        m = FakeMessage(text)
+        self.replies.append(m)
+        return m
+
+
+def test_empty_answer_is_not_persisted(monkeypatch, tmp_path):
+    """Some backends reject an empty assistant turn on the next request."""
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot.llm, "build_payload", lambda *a, **k: {})
+    monkeypatch.setattr(bot.llm, "stream_chat", lambda *a, **k: iter(()))
+    run(bot._generate_and_reply(_FakeReplyMessage()))
+    assert state.history == [{"role": "user", "content": "hi"}]
+
+
 # ---------- command handlers (/start, /help) ----------
 
 class _RecordingMessage:
@@ -111,8 +152,11 @@ def test_start_sends_intro_and_help(allowed):
     update = _fake_update()
     run(bot.start_cmd(update, None))
     assert len(update.message.replies) == 1
-    assert "Send me a message" in update.message.replies[0]
-    assert "/reset" in update.message.replies[0]
+    reply = update.message.replies[0]
+    assert "send me a message" in reply.lower()
+    # /start must not repeat the intro sentence from HELP_TEXT
+    assert reply.lower().count("send me a message") == 1
+    assert "/reset" in reply
 
 
 def test_help_lists_commands(allowed):

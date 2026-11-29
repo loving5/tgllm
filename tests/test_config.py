@@ -62,6 +62,22 @@ def test_invalid_field_types_raise_config_error(tmp_path):
         Config(str(path)).load()
 
 
+def test_allowed_users_must_be_a_list(tmp_path):
+    """Regression: a string was iterated into single digits, locking everyone out."""
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"allowed_users": "12345"}), encoding="utf-8")
+    with pytest.raises(ConfigError):
+        Config(str(path)).load()
+
+
+def test_token_must_be_a_string(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"token": 123, "allowed_users": [1]}),
+                    encoding="utf-8")
+    with pytest.raises(ConfigError):
+        Config(str(path)).load()
+
+
 def test_missing_file_is_fine(tmp_path):
     cfg = Config(str(tmp_path / "nope.json"))
     assert cfg.load() is False

@@ -84,8 +84,8 @@ Config lives in your user folder rather than the repo:
 - Windows: `%LOCALAPPDATA%\tgllm\config.json`
 - Linux and macOS: `~/.config/tgllm/config.json`
 
-`--config <path>` or `TGLLM_CONFIG` moves it elsewhere. Every setting also has
-an environment variable: `TGLLM_TOKEN`, `TGLLM_ALLOWED_USERS` (comma
+`--config <path>` or `TGLLM_CONFIG` moves it elsewhere. Most settings also
+have an environment variable: `TGLLM_TOKEN`, `TGLLM_ALLOWED_USERS` (comma
 separated), `TGLLM_BASE_URL`, `TGLLM_MODEL`.
 
 ```json

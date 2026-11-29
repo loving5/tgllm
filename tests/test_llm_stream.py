@@ -146,5 +146,31 @@ def test_build_payload_think_off():
     assert payload["temperature"] == 0.5
 
 
+class _ReasoningAliasHandler(BaseHTTPRequestHandler):
+    """Some OpenAI-compatible servers call the thinking field `reasoning`."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        body = {"choices": [{"delta": {"reasoning": "pondering"}}]}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b"data: " + json.dumps(body).encode() + b"\n\n")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+    def log_message(self, *args):
+        pass
+
+
+def test_stream_chat_accepts_reasoning_alias():
+    server = _serve(_ReasoningAliasHandler)
+    try:
+        base_url = "http://127.0.0.1:%d" % server.server_address[1]
+        result = list(llm.stream_chat(base_url, {"model": "m", "messages": []}))
+        assert result == [("think", "pondering")]
+    finally:
+        server.shutdown()
+
+
 def test_list_models_unreachable():
     assert llm.list_models("http://127.0.0.1:1", timeout=1) is None

@@ -17,6 +17,42 @@ EDIT_INTERVAL = 1.2  # seconds between message edits while streaming
 _lock = asyncio.Lock()
 
 
+# ---------- text sizing ----------
+
+def _utf16_len(text):
+    """Telegram's 4096 limit counts UTF-16 code units, not code points."""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _chunk_text(text, limit=MSG_LIMIT):
+    """Split `text` into chunks of at most `limit` UTF-16 code units."""
+    chunks, current, size = [], [], 0
+    for ch in text:
+        width = _utf16_len(ch)
+        if size + width > limit and current:
+            chunks.append("".join(current))
+            current, size = [], 0
+        current.append(ch)
+        size += width
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
+def _truncate_utf16(text, limit):
+    """Return `text` cut to at most `limit` UTF-16 code units."""
+    if _utf16_len(text) <= limit:
+        return text
+    out, size = [], 0
+    for ch in text:
+        width = _utf16_len(ch)
+        if size + width > limit:
+            break
+        out.append(ch)
+        size += width
+    return "".join(out)
+
+
 # ---------- streaming reply ----------
 
 async def _keep_typing(chat):
@@ -31,7 +67,7 @@ async def _keep_typing(chat):
 async def _refresh_messages(sent, reply_to, text):
     """Edit/send messages so `sent` together show `text` (chunked to MSG_LIMIT)."""
     text = text or "…"
-    chunks = [text[i:i + MSG_LIMIT] for i in range(0, len(text), MSG_LIMIT)]
+    chunks = _chunk_text(text)
     for i, chunk in enumerate(chunks):
         try:
             if i < len(sent):
@@ -106,12 +142,17 @@ async def _generate_and_reply(message):
         answer = after.strip()
 
     await _refresh_messages(sent, message, answer or "(empty reply)")
-    STATE.history.append({"role": "assistant", "content": answer})
-    STATE.save()
+    # Don't persist an empty assistant turn: some backends reject empty content
+    # on the next request.
+    if answer.strip():
+        STATE.history.append({"role": "assistant", "content": answer})
+        STATE.save()
 
     if thinking:
         print("\n--- THINKING ---\n" + thinking + "\n--- END THINKING ---\n")
-        shown = thinking[:3500] + ("\n… (truncated)" if len(thinking) > 3500 else "")
+        shown = _truncate_utf16(thinking, 3500)
+        if shown != thinking:
+            shown += "\n… (truncated)"
         try:
             await message.reply_html("<blockquote expandable>"
                                      + html.escape(shown) + "</blockquote>")
@@ -161,8 +202,7 @@ HELP_TEXT = (
 async def start_cmd(update, ctx):
     if not _is_allowed(update):
         return
-    await update.message.reply_text(
-        "Hi! Send me a message and I'll pass it to your local model.\n\n" + HELP_TEXT)
+    await update.message.reply_text("Hi! " + HELP_TEXT)
 
 
 async def help_cmd(update, ctx):
@@ -380,7 +420,7 @@ async def settings_cmd(update, ctx):
         "Model: " + STATE.model,
         "Thinking: " + ("on" if STATE.think else "off"),
         "Temperature: " + str(temp),
-        "History: " + str(len(STATE.history)) + " messages",
+        "History: " + str(max(0, min(len(STATE.history), STATE.history_limit))) + " messages",
         "System prompt: " + (prompt or "(none)"),
         "Presets: " + (", ".join(sorted(STATE.presets)) or "(none)"),
         "Backend: " + CFG.base_url,

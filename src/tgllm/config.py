@@ -4,6 +4,8 @@ import shutil
 
 from platformdirs import user_config_dir
 
+from .jsonio import write_json_atomic
+
 APP_NAME = "tgllm"
 DEFAULT_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_HISTORY_LIMIT = 20
@@ -72,13 +74,23 @@ class Config:
             except (OSError, ValueError) as e:
                 raise ConfigError("Cannot read config file " + self.path + ": " + str(e))
             try:
-                self.token = data.get("token", "")
+                token = data.get("token", "")
+                if not isinstance(token, str):
+                    raise ConfigError("token must be a string")
+                self.token = token
                 users = data.get("allowed_users", [])
+                if not isinstance(users, list):
+                    raise ConfigError(
+                        "allowed_users must be a list of Telegram user IDs")
                 if "owner_id" in data and data["owner_id"] not in users:  # legacy key
                     users.append(data["owner_id"])
                 self.allowed_users = [int(u) for u in users]
-                self.base_url = data.get("base_url", DEFAULT_BASE_URL).rstrip("/")
-                self.model = data.get("model", "")
+                base_url = data.get("base_url", DEFAULT_BASE_URL)
+                model = data.get("model", "")
+                if not isinstance(base_url, str) or not isinstance(model, str):
+                    raise ConfigError("base_url and model must be strings")
+                self.base_url = base_url.rstrip("/")
+                self.model = model
                 self.history_limit = int(data.get("history_limit", DEFAULT_HISTORY_LIMIT))
             except (AttributeError, TypeError, ValueError) as e:
                 raise ConfigError("Config file has invalid values ("
@@ -96,18 +108,13 @@ class Config:
         return existed
 
     def save(self):
-        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
-        data = {
+        write_json_atomic(self.path, {
             "token": self.token,
             "allowed_users": self.allowed_users,
             "base_url": self.base_url,
             "model": self.model,
             "history_limit": self.history_limit,
-        }
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
-        if os.name == "posix":  # token inside: owner-only permissions
-            os.chmod(self.path, 0o600)
+        })
 
     def masked_token(self):
         if not self.token:

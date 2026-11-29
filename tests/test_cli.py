@@ -108,8 +108,9 @@ def test_setup_reuses_existing_config(monkeypatch, tmp_path):
     monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
     monkeypatch.setattr(cli, "validate_token", valid_token)
     monkeypatch.setattr(cli.llm, "list_models", two_models)
-    # keep token (default), keep users (default), backend default, model default
-    feed(monkeypatch, ["", "", "", ""])
+    # keep token (default), keep users (default), no extra user,
+    # backend default, model default
+    feed(monkeypatch, ["", "", "n", "", ""])
     assert cli.main(["setup"]) == 0
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["token"] == "fake-token-abcdef"
@@ -204,3 +205,80 @@ def test_validate_token_status_mapping(monkeypatch):
         assert cli.validate_token("err") is None
     finally:
         server.shutdown()
+
+
+class _AckHandler(BaseHTTPRequestHandler):
+    """First getUpdates returns a user message; later calls return nothing."""
+
+    calls = []
+
+    def do_GET(self):
+        _AckHandler.calls.append(self.path)
+        if len(_AckHandler.calls) == 1:
+            updates = [{"update_id": 6, "message": {
+                "from": {"id": 42, "username": "alice", "is_bot": False},
+                "text": "hi"}}]
+        else:
+            updates = []
+        body = json.dumps({"ok": True, "result": updates}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_wait_for_user_message_acknowledges_update(monkeypatch):
+    """Regression: the detected message stayed pending, so the bot replayed it."""
+    _AckHandler.calls = []
+    server = HTTPServer(("127.0.0.1", 0), _AckHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setattr(cli, "TELEGRAM_API",
+                            "http://127.0.0.1:%d" % server.server_address[1])
+        uid, label, status = cli.wait_for_user_message("faketoken", timeout=5)
+        assert (uid, label, status) == (42, "@alice", "ok")
+        assert len(_AckHandler.calls) == 2
+        assert "offset=7" in _AckHandler.calls[1]
+        assert "timeout=0" in _AckHandler.calls[1]
+    finally:
+        server.shutdown()
+
+
+def test_config_flag_works_after_subcommand(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.delenv("TGLLM_CONFIG", raising=False)
+    assert cli.main(["doctor", "--config", str(cfg_path)]) == 1
+    assert str(cfg_path) in capsys.readouterr().out
+    # the original position must keep working too
+    assert cli.main(["--config", str(cfg_path), "doctor"]) == 1
+    assert str(cfg_path) in capsys.readouterr().out
+
+
+def test_setup_rejects_bad_owner_id(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    assert cli.main(["setup", "--token", "faketoken", "--owner-id", "abc"]) == 1
+    assert not cfg_path.exists()
+
+
+def test_setup_can_add_user_while_keeping_existing(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({
+        "token": "t",
+        "allowed_users": [5],
+        "base_url": "http://localhost:11434/v1",
+        "model": "model-a",
+    }), encoding="utf-8")
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli, "wait_for_user_message",
+                        lambda *a, **k: (7, "@bob", "ok"))
+    monkeypatch.setattr(cli.llm, "list_models", two_models)
+    # keep token, keep users, add another -> detected 7, stop, backend, model
+    feed(monkeypatch, ["", "", "y", "n", "", ""])
+    assert cli.main(["setup"]) == 0
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["allowed_users"] == [5, 7]

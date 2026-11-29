@@ -62,6 +62,12 @@ if (-not (Test-Path -LiteralPath $dest)) {
     if ($script:IsFile) { exit 1 } else { return }
 }
 
+# Never operate on a drive root (e.g. "-Destination C:\ -Yes").
+if ($dest -eq [IO.Path]::GetPathRoot($dest)) {
+    Write-Host "Refusing to remove a drive root: '$dest'" -ForegroundColor Red
+    if ($script:IsFile) { exit 1 } else { return }
+}
+
 $shim = Join-Path $dest "tgllm.cmd"
 if (-not (Test-Path -LiteralPath $shim)) {
     Write-Note "'$dest' doesn't look like a tgllm install (no tgllm.cmd)."
@@ -69,7 +75,8 @@ if (-not (Test-Path -LiteralPath $shim)) {
 }
 
 $portableConfig = Join-Path $dest "config.json"
-if (Test-Path -LiteralPath $portableConfig) {
+$isPortable = Test-Path -LiteralPath $portableConfig
+if ($isPortable) {
     Write-Note "This looks like a portable install: removing the folder also removes config.json and chat history inside it."
 }
 
@@ -87,15 +94,14 @@ Write-Ok "Removed $dest"
 
 $configDir = Join-Path $env:LOCALAPPDATA "tgllm"
 $removeConfig = [bool]$RemoveConfig
-if (-not $removeConfig -and -not (Test-Path -LiteralPath $portableConfig) -and
+if (-not $removeConfig -and -not $isPortable -and
     (Test-Path -LiteralPath $configDir)) {
     $removeConfig = Confirm-Yes "Also delete your config and chat history in $configDir?"
 }
-if ($removeConfig -and (Test-Path -LiteralPath $configDir) -and
-    -not (Test-Path -LiteralPath $portableConfig)) {
+if ($removeConfig -and (Test-Path -LiteralPath $configDir) -and -not $isPortable) {
     Remove-Item -LiteralPath $configDir -Recurse -Force
     Write-Ok "Removed $configDir"
-} elseif ((Test-Path -LiteralPath $configDir) -and -not (Test-Path -LiteralPath $portableConfig)) {
+} elseif ((Test-Path -LiteralPath $configDir) -and -not $isPortable) {
     Write-Note "Kept your config and history in $configDir"
 }
 

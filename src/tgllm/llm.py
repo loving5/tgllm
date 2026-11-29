@@ -51,8 +51,11 @@ def _stream(base_url, payload):
             if not choices:
                 continue  # usage-only / keep-alive chunks have no choices
             delta = choices[0].get("delta") or {}
-            if delta.get("reasoning_content"):
-                yield "think", delta["reasoning_content"]
+            # Backends disagree on the key: DeepSeek/vLLM use reasoning_content,
+            # some others use reasoning. Accept both.
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                yield "think", reasoning
             elif delta.get("content"):
                 yield "text", delta["content"]
 

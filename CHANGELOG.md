@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.0 - 2026-11-29
+
+- Config and chat history are written atomically, so a crash or power loss
+  can't leave a truncated `config.json` or `state.json`.
+- `tgllm setup` now confirms the message it used to detect your user ID, so
+  the bot no longer replies to that old message on first start.
+- Re-running `tgllm setup` can add allowed users without re-detecting the
+  owner first.
+- `tgllm run --config <path>` (and the other subcommands) accepts `--config`
+  after the subcommand as well as before it.
+- Replies are split by Telegram's UTF-16 limit, so emoji-heavy output no
+  longer fails to send. Thinking text is truncated the same way.
+- Backends that report thinking as `reasoning` (not `reasoning_content`) are
+  now recognised.
+- `tgllm config` shows the model selected with `/model`, and `/settings`
+  reports the effective history size.
+- `/start` no longer repeats its intro sentence.
+- Config validation is stricter: `allowed_users` must be a list, and `token`,
+  `base_url` and `model` must be strings. Bad values give a clear error
+  instead of a traceback or silently wrong data.
+- The history window never starts with an assistant turn, and a history limit
+  of 0 now means no history.
+- Empty assistant replies are not saved, avoiding backend errors on the next
+  message.
+- `tgllm setup --owner-id abc` fails with a clear message.
+- The uninstaller refuses drive roots and detects portable installs before
+  removing the folder.
+- Redirected terminal output is UTF-8, so logging user or model text with
+  emoji no longer crashes on Windows.
+
 ## 0.1.1 - 2026-11-29
 
 - Windows installer (`scripts/install.ps1`) now asks where to install with a
@@ -36,4 +66,4 @@ First public release.
   `tgllm doctor` (non-zero exit code when checks fail), `tgllm config`, plus an
   interactive menu when launched without arguments.
 - Config lives in the per-user config directory, not the project folder.
-  Every setting can also be set with an environment variable.
+  Most settings can also be set with an environment variable (see README).

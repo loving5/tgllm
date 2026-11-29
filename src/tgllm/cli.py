@@ -13,6 +13,7 @@ import requests
 
 from . import __version__, bot, llm
 from .config import Config, ConfigError, DEFAULT_BASE_URL
+from .state import ChatState
 
 TELEGRAM_API = "https://api.telegram.org"
 
@@ -29,6 +30,23 @@ def _init_color():
         if sys.platform == "win32":
             os.system("")  # enable ANSI VT processing on Windows
         _color_on = True
+
+
+def _init_stdio():
+    """Keep logging from crashing when output is redirected.
+
+    On Windows before Python 3.15, redirected stdout uses the locale code page
+    (often cp1252), so printing user text or model output containing emoji
+    raises UnicodeEncodeError. UTF-8 with replacement keeps it going. Terminal
+    output is left alone.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is None or stream.isatty():
+                continue
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 def c(text, color):
@@ -83,6 +101,15 @@ def validate_token(token):
     return None  # server error / rate limit: can't verify either way
 
 
+def _ack_updates(token, offset):
+    """Best-effort: confirm updates up to `offset` so the bot doesn't replay them."""
+    try:
+        requests.get(TELEGRAM_API + "/bot" + token + "/getUpdates",
+                     params={"offset": offset, "timeout": 0}, timeout=10)
+    except requests.RequestException:
+        pass
+
+
 def wait_for_user_message(token, timeout=120):
     """Poll getUpdates until someone messages the bot.
 
@@ -116,6 +143,7 @@ def wait_for_user_message(token, timeout=120):
                 user = msg["from"]
                 label = "@" + user["username"] if user.get("username") \
                     else user.get("first_name", "?")
+                _ack_updates(token, offset)
                 return user["id"], label, "ok"
     return None, None, "timeout"
 
@@ -176,40 +204,46 @@ def cmd_setup(args):
 
     # --- allowed users ---
     if arg_owner_ids:
-        cfg.allowed_users = [int(i) for i in arg_owner_ids]
-    elif cfg.allowed_users and ask_yes_no(
-            "Keep the existing allowed users ("
-            + ", ".join(str(u) for u in cfg.allowed_users) + ")?", True):
-        pass
+        try:
+            cfg.allowed_users = [int(i) for i in arg_owner_ids]
+        except ValueError:
+            fail("--owner-id must be one or more numeric Telegram user IDs.")
+            return 1
     else:
-        cfg.allowed_users = []
-        legacy_id = legacy.get("owner_id")
-        if legacy_id and ask_yes_no("Use your existing user ID (" + str(legacy_id) + ")?", True):
-            cfg.allowed_users.append(int(legacy_id))
+        if cfg.allowed_users and ask_yes_no(
+                "Keep the existing allowed users ("
+                + ", ".join(str(u) for u in cfg.allowed_users) + ")?", True):
+            pass
         else:
-            print("\nTo authorize yourself, tgllm needs your Telegram user ID.")
-            print("Just send any message to your bot — I'll watch for it for 2 minutes.")
-            print("(If you already sent one, that works too.)\n")
-            while not cfg.allowed_users:
-                uid, label, status = wait_for_user_message(cfg.token)
-                if status == "conflict":
-                    fail("Another instance of the bot is already polling Telegram.")
-                    info("Stop it first (close any running 'tgllm run'), then run setup again.")
-                    return 1
-                if uid is None:
-                    fail("No message received within 2 minutes.")
-                    if ask_yes_no("Try again?", True):
+            cfg.allowed_users = []
+            legacy_id = legacy.get("owner_id")
+            if legacy_id and ask_yes_no("Use your existing user ID (" + str(legacy_id) + ")?", True):
+                cfg.allowed_users.append(int(legacy_id))
+            else:
+                print("\nTo authorize yourself, tgllm needs your Telegram user ID.")
+                print("Just send any message to your bot — I'll watch for it for 2 minutes.")
+                print("(If you already sent one, that works too.)\n")
+                while not cfg.allowed_users:
+                    uid, label, status = wait_for_user_message(cfg.token)
+                    if status == "conflict":
+                        fail("Another instance of the bot is already polling Telegram.")
+                        info("Stop it first (close any running 'tgllm run'), then run setup again.")
+                        return 1
+                    if uid is None:
+                        fail("No message received within 2 minutes.")
+                        if ask_yes_no("Try again?", True):
+                            continue
+                        manual = ask("Enter your numeric user ID manually (e.g. from @userinfobot)")
+                        if manual.isdigit():
+                            uid, label = int(manual), "manual entry"
+                        else:
+                            continue
+                    ok("Detected user " + label + " (id " + str(uid) + ")")
+                    if label != "manual entry" and not ask_yes_no("Is this you?", True):
+                        info("Okay, waiting for a different message...")
                         continue
-                    manual = ask("Enter your numeric user ID manually (e.g. from @userinfobot)")
-                    if manual.isdigit():
-                        uid, label = int(manual), "manual entry"
-                    else:
-                        continue
-                ok("Detected user " + label + " (id " + str(uid) + ")")
-                if label != "manual entry" and not ask_yes_no("Is this you?", True):
-                    info("Okay, waiting for a different message...")
-                    continue
-                cfg.allowed_users.append(uid)
+                    cfg.allowed_users.append(uid)
+        # Offer to add more whether the owner kept the old list or was detected.
         while ask_yes_no("Add another allowed user?", False):
             print("Ask them to send any message to your bot — watching for 2 minutes...")
             uid, label, status = wait_for_user_message(cfg.token)
@@ -346,6 +380,8 @@ def cmd_config(args):
         info("Run 'tgllm setup' to create one.")
         return 1
     cfg.load()
+    state = ChatState(cfg.state_path())
+    state.load()
     print(c("\ntgllm config", "bold") + "\n")
     print("  Config file:    " + cfg.path)
     print("  State file:     " + cfg.state_path())
@@ -353,6 +389,7 @@ def cmd_config(args):
     print("  Allowed users:  " + (", ".join(str(u) for u in cfg.allowed_users) or "(none)"))
     print("  Backend URL:    " + cfg.base_url)
     print("  Default model:  " + (cfg.model or "(none)"))
+    print("  Active model:   " + (state.model or cfg.model or "(none)") + "  (from /model)")
     print("  History limit:  " + str(cfg.history_limit))
     return 0
 
@@ -440,6 +477,7 @@ def interactive_menu(args):
 
 
 def main(argv=None):
+    _init_stdio()
     _init_color()
     parser = argparse.ArgumentParser(
         prog="tgllm",
@@ -448,15 +486,25 @@ def main(argv=None):
     parser.add_argument("--config", help="Path to config file (default: per-user config dir)")
     sub = parser.add_subparsers(dest="command")
 
+    # Accept --config after the subcommand too. SUPPRESS keeps the top-level
+    # value when the flag is not repeated.
+    def add_config(p):
+        p.add_argument("--config", default=argparse.SUPPRESS,
+                       help="Path to config file")
+
     p_setup = sub.add_parser("setup", help="Interactive setup wizard")
+    add_config(p_setup)
     p_setup.add_argument("--token", help="Telegram bot token")
     p_setup.add_argument("--owner-id", nargs="+", help="Allowed Telegram user ID(s)")
     p_setup.add_argument("--url", help="OpenAI-compatible backend URL")
     p_setup.add_argument("--model", help="Default model name")
 
-    sub.add_parser("run", help="Start the bot")
-    sub.add_parser("doctor", help="Check config, token, and backend health")
-    sub.add_parser("config", help="Show current configuration")
+    p_run = sub.add_parser("run", help="Start the bot")
+    add_config(p_run)
+    p_doctor = sub.add_parser("doctor", help="Check config, token, and backend health")
+    add_config(p_doctor)
+    p_config = sub.add_parser("config", help="Show current configuration")
+    add_config(p_config)
 
     args = parser.parse_args(argv)
     if not args.command:
