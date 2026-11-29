@@ -282,3 +282,54 @@ def test_setup_can_add_user_while_keeping_existing(monkeypatch, tmp_path):
     assert cli.main(["setup"]) == 0
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert cfg["allowed_users"] == [5, 7]
+
+
+# ---------- single-instance guard ----------
+
+def _write_config(cfg_path):
+    cfg_path.write_text(json.dumps({
+        "token": "faketoken",
+        "allowed_users": [1],
+        "base_url": "http://localhost:11434/v1",
+        "model": "model-a",
+    }), encoding="utf-8")
+
+
+def test_run_refuses_second_instance(monkeypatch, tmp_path, capsys):
+    """Regression: a duplicate bot split /system and chat between instances."""
+    from tgllm.lock import InstanceLock
+
+    cfg_path = tmp_path / "config.json"
+    _write_config(cfg_path)
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+
+    held = InstanceLock(str(tmp_path / "tgllm.lock")).acquire()
+    try:
+        rc = cli.main(["run"])
+    finally:
+        held.release()
+
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "already running" in out
+    assert "Traceback" not in out
+
+
+def test_run_reports_telegram_conflict(monkeypatch, tmp_path, capsys):
+    """Same token polled elsewhere (another machine) has no local lock to help."""
+    cfg_path = tmp_path / "config.json"
+    _write_config(cfg_path)
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+
+    def busy(cfg):
+        raise cli.Conflict("terminated by other getUpdates request")
+
+    monkeypatch.setattr(cli.bot, "run", busy)
+    rc = cli.main(["run"])
+
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "already polling" in out
+    assert "Traceback" not in out

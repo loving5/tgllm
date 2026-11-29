@@ -10,9 +10,11 @@ import time
 import traceback
 
 import requests
+from telegram.error import Conflict
 
 from . import __version__, bot, llm
 from .config import Config, ConfigError, DEFAULT_BASE_URL
+from .lock import AlreadyRunning
 from .state import ChatState
 
 TELEGRAM_API = "https://api.telegram.org"
@@ -420,6 +422,14 @@ def cmd_run(args):
         bot.run(cfg)
     except KeyboardInterrupt:
         print("\nStopped.")
+    except AlreadyRunning as e:
+        fail(str(e))
+        info("Stop the other instance first, then start one bot.")
+        return 1
+    except Conflict:
+        fail("Another process is already polling this bot token (Telegram Conflict).")
+        info("Stop the other tgllm instance, or use a different bot token.")
+        return 1
     except Exception as e:
         if "token" in str(e).lower():
             fail("Telegram rejected the bot token.")

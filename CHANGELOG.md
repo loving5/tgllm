@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Only one bot instance can run at a time. A lock file next to the config
+  (`tgllm.lock`) makes a second `tgllm run` exit with a clear message instead
+  of polling the same token. Two instances made Telegram split updates between
+  them, so commands like `/system` looked like they did nothing: one process
+  saved the prompt, the other answered with its stale in-memory state.
+- If Telegram reports a `Conflict` (the token is already being polled, for
+  example on another machine), `tgllm run` now prints a friendly error instead
+  of a traceback.
+
 ## 0.2.0 - 2026-11-29
 
 - Config and chat history are written atomically, so a crash or power loss

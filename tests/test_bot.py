@@ -230,3 +230,40 @@ def test_owner_cannot_remove_self(monkeypatch):
     cfg, reply = _run_users(monkeypatch, [1, 2], 1, "/users remove 1")
     assert cfg.allowed_users == [1, 2]
     assert "can't remove yourself" in reply.lower()
+
+
+# ---------- single-instance guard ----------
+
+class _LockedCfg:
+    """Just enough Config for bot.run() to hit the lock before anything else."""
+
+    token = "faketoken"
+    model = "model-a"
+    base_url = "http://x"
+    allowed_users = [1]
+    history_limit = 20
+
+    def __init__(self, tmp_path):
+        self._tmp = tmp_path
+
+    def lock_path(self):
+        return str(self._tmp / "tgllm.lock")
+
+    def state_path(self):
+        return str(self._tmp / "state.json")
+
+
+def test_run_refuses_second_instance(tmp_path):
+    """Regression: two bots split Telegram updates, so /system looked dead."""
+    from tgllm.lock import AlreadyRunning, InstanceLock
+
+    cfg = _LockedCfg(tmp_path)
+    held = InstanceLock(cfg.lock_path()).acquire()
+    try:
+        with pytest.raises(AlreadyRunning):
+            bot.run(cfg)
+    finally:
+        held.release()
+
+    # the refusal happened before any state was loaded or created
+    assert not (tmp_path / "state.json").exists()

@@ -126,3 +126,7 @@ class Config:
     def state_path(self):
         """Conversation state lives next to the config file."""
         return os.path.join(os.path.dirname(os.path.abspath(self.path)), "state.json")
+
+    def lock_path(self):
+        """Single-instance lock; lives next to the config file too."""
+        return os.path.join(os.path.dirname(os.path.abspath(self.path)), "tgllm.lock")

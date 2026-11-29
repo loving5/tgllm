@@ -7,6 +7,7 @@ import time
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
 
 from . import llm
+from .lock import InstanceLock
 from .state import ChatState
 
 CFG = None
@@ -469,28 +470,34 @@ async def _post_init(app):
 def run(cfg):
     """Start polling. Blocks until interrupted."""
     global CFG, STATE
-    CFG = cfg
-    STATE = ChatState(cfg.state_path(), cfg.history_limit)
-    STATE.load()
-    if not STATE.model:
-        STATE.model = cfg.model
+    # Refuse a second instance before touching state or Telegram: two pollers
+    # split updates between them, which silently breaks commands like /system.
+    lock = InstanceLock(cfg.lock_path()).acquire()
+    try:
+        CFG = cfg
+        STATE = ChatState(cfg.state_path(), cfg.history_limit)
+        STATE.load()
+        if not STATE.model:
+            STATE.model = cfg.model
 
-    print("Starting bot...")
-    print(_check_backend())
-    app = ApplicationBuilder().token(cfg.token).post_init(_post_init).build()
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("ping", ping))
-    app.add_handler(CommandHandler("system", system_cmd))
-    app.add_handler(CommandHandler("preset", preset_cmd))
-    app.add_handler(CommandHandler("model", model_cmd))
-    app.add_handler(CommandHandler("think", think_cmd))
-    app.add_handler(CommandHandler("temp", temp_cmd))
-    app.add_handler(CommandHandler("reset", reset_cmd))
-    app.add_handler(CommandHandler("undo", undo_cmd))
-    app.add_handler(CommandHandler("retry", retry_cmd))
-    app.add_handler(CommandHandler("users", users_cmd))
-    app.add_handler(CommandHandler("settings", settings_cmd))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
-    print("Waiting for messages.")
-    app.run_polling()
+        print("Starting bot...")
+        print(_check_backend())
+        app = ApplicationBuilder().token(cfg.token).post_init(_post_init).build()
+        app.add_handler(CommandHandler("start", start_cmd))
+        app.add_handler(CommandHandler("help", help_cmd))
+        app.add_handler(CommandHandler("ping", ping))
+        app.add_handler(CommandHandler("system", system_cmd))
+        app.add_handler(CommandHandler("preset", preset_cmd))
+        app.add_handler(CommandHandler("model", model_cmd))
+        app.add_handler(CommandHandler("think", think_cmd))
+        app.add_handler(CommandHandler("temp", temp_cmd))
+        app.add_handler(CommandHandler("reset", reset_cmd))
+        app.add_handler(CommandHandler("undo", undo_cmd))
+        app.add_handler(CommandHandler("retry", retry_cmd))
+        app.add_handler(CommandHandler("users", users_cmd))
+        app.add_handler(CommandHandler("settings", settings_cmd))
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
+        print("Waiting for messages.")
+        app.run_polling()
+    finally:
+        lock.release()

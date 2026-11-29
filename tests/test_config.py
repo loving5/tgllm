@@ -37,6 +37,11 @@ def test_migrate_legacy_config_absent(tmp_path):
                                  str(tmp_path / "missing.json")) is False
 
 
+def test_lock_path_lives_next_to_config(tmp_path):
+    cfg = Config(str(tmp_path / "config.json"))
+    assert cfg.lock_path() == str(tmp_path / "tgllm.lock")
+
+
 def test_save_with_relative_path(tmp_path, monkeypatch):
     """Regression: makedirs('') crashed when --config was a relative filename."""
     monkeypatch.chdir(tmp_path)
