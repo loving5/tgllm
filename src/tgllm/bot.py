@@ -3,8 +3,11 @@
 import asyncio
 import html
 import time
+import uuid
 
-from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (ApplicationBuilder, CallbackQueryHandler,
+                          CommandHandler, MessageHandler, filters)
 
 from . import llm
 from .lock import InstanceLock
@@ -16,6 +19,17 @@ MSG_LIMIT = 4000  # Telegram max is 4096, leave headroom
 EDIT_INTERVAL = 1.2  # seconds between message edits while streaming
 
 _lock = asyncio.Lock()
+_runs = {}  # request id -> {"token": CancelToken, "user_id": id}
+
+
+def _serialized(handler):
+    """Commands queue behind the current generation, like they did before
+    concurrent updates were enabled. Reply/retry already take the lock."""
+    async def wrapped(update, ctx):
+        async with _lock:
+            return await handler(update, ctx)
+    wrapped.__name__ = getattr(handler, "__name__", "handler")
+    return wrapped
 
 
 # ---------- text sizing ----------
@@ -56,6 +70,21 @@ def _truncate_utf16(text, limit):
 
 # ---------- streaming reply ----------
 
+def _stop_keyboard(run_id):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("⏹ Stop", callback_data="stop:" + run_id)]])
+
+
+async def _clear_stop_button(sent):
+    if not sent:
+        return
+    try:
+        await sent[0].edit_reply_markup(
+            reply_markup=InlineKeyboardMarkup([]))
+    except Exception as e:
+        print("Could not clear stop button:", e)
+
+
 async def _keep_typing(chat):
     try:
         while True:
@@ -92,73 +121,124 @@ async def _generate_and_reply(message):
     """Stream a completion for the current state and deliver it via `message`."""
     loop = asyncio.get_running_loop()
     q = asyncio.Queue()
-    payload = llm.build_payload(STATE.model, STATE.messages(),
-                                think=STATE.think, temperature=STATE.temperature)
+    sender = getattr(message, "from_user", None)
+    user_id = getattr(sender, "id", None)
+    stop_enabled = bool(getattr(CFG, "stop_button", True))
+    run_id = uuid.uuid4().hex if stop_enabled else None
+    cancel = llm.CancelToken() if stop_enabled else None
+    if run_id is not None:
+        _runs[run_id] = {"token": cancel, "user_id": user_id}
+
+    payload = llm.build_payload(
+        STATE.model, STATE.messages(user_id),
+        think=STATE.think, temperature=STATE.temperature,
+        max_tokens=getattr(CFG, "max_tokens", None),
+        extra_body=getattr(CFG, "extra_body", None))
+
+    request_kwargs = {}
+    api_key = getattr(CFG, "api_key", None)
+    if api_key:
+        request_kwargs["api_key"] = api_key
+    timeout = getattr(CFG, "request_timeout", None)
+    if timeout:
+        request_kwargs["timeout"] = timeout
+    extra_headers = getattr(CFG, "extra_headers", None)
+    if extra_headers:
+        request_kwargs["headers"] = extra_headers
+    if cancel is not None:
+        request_kwargs["cancel"] = cancel
 
     def worker():
         try:
-            for kind, text in llm.stream_chat(CFG.base_url, payload):
+            for kind, text in llm.stream_chat(CFG.base_url, payload,
+                                              **request_kwargs):
                 loop.call_soon_threadsafe(q.put_nowait, (kind, text))
             loop.call_soon_threadsafe(q.put_nowait, ("done", ""))
         except Exception as e:
-            loop.call_soon_threadsafe(q.put_nowait, ("error", str(e)))
+            loop.call_soon_threadsafe(q.put_nowait, ("error", e))
 
     worker_task = asyncio.create_task(asyncio.to_thread(worker))
     typing_task = asyncio.create_task(_keep_typing(message.chat))
-    await message.chat.send_action("typing")
+    sent = []
+    try:
+        await message.chat.send_action("typing")
+        if stop_enabled:
+            sent.append(await message.reply_text(
+                "…", reply_markup=_stop_keyboard(run_id)))
+        else:
+            sent.append(await message.reply_text("…"))
 
-    sent = [await message.reply_text("…")]
-    thinking_parts, answer_parts = [], []
-    error = None
-    last_edit = 0.0
+        thinking_parts, answer_parts = [], []
+        error = None
+        last_edit = 0.0
 
-    while True:
-        kind, text = await q.get()
-        if kind == "done":
-            break
-        if kind == "error":
-            error = text
-            break
-        (thinking_parts if kind == "think" else answer_parts).append(text)
-        now = time.monotonic()
-        if now - last_edit >= EDIT_INTERVAL:
-            last_edit = now
-            display = "".join(answer_parts) or "💭 thinking…"
-            await _refresh_messages(sent, message, display)
+        while True:
+            kind, text = await q.get()
+            if kind == "done":
+                break
+            if kind == "error":
+                error = text
+                break
+            (thinking_parts if kind == "think" else answer_parts).append(text)
+            now = time.monotonic()
+            if now - last_edit >= EDIT_INTERVAL:
+                last_edit = now
+                display = "".join(answer_parts) or "💭 thinking…"
+                await _refresh_messages(sent, message, display)
 
-    typing_task.cancel()
-    await worker_task
+        stopped = isinstance(error, llm.StreamCancelled)
+        if error and not stopped:
+            hint = llm.describe_error(error, CFG.base_url, STATE.model)
+            print("Request failed:", error)
+            await _refresh_messages(sent, message, "Request failed: " + hint)
+            return
 
-    if error:
-        print("Request failed:", error)
-        await _refresh_messages(sent, message, "Request failed: " + error)
-        return
+        thinking = "".join(thinking_parts).strip()
+        answer = "".join(answer_parts)
+        # Fallback for models that embed <think> tags in content instead of
+        # reasoning_content.
+        if "</think>" in answer:
+            before, after = answer.split("</think>", 1)
+            thinking = (thinking + "\n" + before.replace("<think>", "")).strip()
+            answer = after.strip()
 
-    thinking = "".join(thinking_parts).strip()
-    answer = "".join(answer_parts)
-    # Fallback for models that embed <think> tags in content instead of reasoning_content
-    if "</think>" in answer:
-        before, after = answer.split("</think>", 1)
-        thinking = (thinking + "\n" + before.replace("<think>", "")).strip()
-        answer = after.strip()
+        if stopped:
+            print("Stopped by user")
+            display = (answer + "\n\n" if answer else "") + "⏹ Stopped"
+        else:
+            display = answer or "(empty reply)"
+        await _refresh_messages(sent, message, display)
 
-    await _refresh_messages(sent, message, answer or "(empty reply)")
-    # Don't persist an empty assistant turn: some backends reject empty content
-    # on the next request.
-    if answer.strip():
-        STATE.history.append({"role": "assistant", "content": answer})
-        STATE.save()
+        # Don't persist an empty assistant turn: some backends reject empty
+        # content on the next request. A non-empty partial is kept.
+        if answer.strip():
+            STATE.active_history(user_id).append(
+                {"role": "assistant", "content": answer})
+            STATE.save()
 
-    if thinking:
-        print("\n--- THINKING ---\n" + thinking + "\n--- END THINKING ---\n")
-        shown = _truncate_utf16(thinking, 3500)
-        if shown != thinking:
-            shown += "\n… (truncated)"
+        if thinking:
+            print("\n--- THINKING ---\n" + thinking + "\n--- END THINKING ---\n")
+            shown = _truncate_utf16(thinking, 3500)
+            if shown != thinking:
+                shown += "\n… (truncated)"
+            try:
+                await message.reply_html("<blockquote expandable>"
+                                         + html.escape(shown) + "</blockquote>")
+            except Exception as e:
+                print("Could not send thinking message:", e)
+    except BaseException:
+        if cancel is not None:
+            cancel.cancel()
+        raise
+    finally:
+        typing_task.cancel()
         try:
-            await message.reply_html("<blockquote expandable>"
-                                     + html.escape(shown) + "</blockquote>")
-        except Exception as e:
-            print("Could not send thinking message:", e)
+            await worker_task
+        except Exception:
+            pass
+        if run_id is not None:
+            _runs.pop(run_id, None)
+            await _clear_stop_button(sent)
 
 
 # ---------- helpers ----------
@@ -178,12 +258,35 @@ def _arg_text(update):
 
 
 def _check_backend():
-    names = llm.list_models(CFG.base_url)
+    api_key = getattr(CFG, "api_key", None)
+    names = llm.list_models(CFG.base_url, api_key=api_key)
     if names is None:
+        status = llm.last_models_status()
+        if status in (401, 403):
+            return ("Backend at " + CFG.base_url + " requires auth (HTTP "
+                    + str(status) + "). Set api_key in the config.")
         return "Cannot reach backend at " + CFG.base_url
-    if STATE.model in names:
-        return "Backend OK, model found: " + STATE.model
-    return "Backend reachable but model not found. Installed: " + ", ".join(names)
+    lines = []
+    if STATE.model and STATE.model in names:
+        lines.append("Backend OK, model found: " + STATE.model)
+    elif STATE.model:
+        lines.append("Backend reachable but model not found. Installed: "
+                     + ", ".join(names))
+    else:
+        lines.append("Backend reachable (" + str(len(names)) + " models).")
+
+    if STATE.model:
+        probe = llm.check_chat(
+            CFG.base_url, STATE.model, api_key=api_key,
+            timeout=min(20, getattr(CFG, "request_timeout", 20)))
+        if probe.get("ok"):
+            lines.append("Chat works (model " + STATE.model
+                         + ", first token " + str(round(probe["latency"], 2))
+                         + "s).")
+        else:
+            lines.append("Chat check failed: " + probe.get("error", "?")
+                         + " (the bot will still start)")
+    return "\n".join(lines)
 
 
 # ---------- command handlers ----------
@@ -280,15 +383,36 @@ async def preset_cmd(update, ctx):
 async def model_cmd(update, ctx):
     if not _is_allowed(update):
         return
+    api_key = getattr(CFG, "api_key", None)
     arg = _arg_text(update)
     if not arg:
-        names = llm.list_models(CFG.base_url)
+        names = llm.list_models(CFG.base_url, api_key=api_key)
         text = "Current model: " + STATE.model
         if names:
-            text += "\n\nInstalled:\n" + "\n".join("• " + n for n in names)
+            text += "\n\nInstalled:\n" + "\n".join(
+                str(i) + ") " + n for i, n in enumerate(names, 1))
         await update.message.reply_text(text)
         return
-    names = llm.list_models(CFG.base_url)
+
+    names = llm.list_models(CFG.base_url, api_key=api_key)
+    if arg == "default":
+        default = getattr(CFG, "model", "")
+        if not default:
+            await update.message.reply_text("No default model is set in the config.")
+            return
+        STATE.model = default
+        STATE.save()
+        await update.message.reply_text("Model reset to config default: " + default + " ✅")
+        return
+
+    if arg.isdigit() and names:
+        index = int(arg)
+        if not 1 <= index <= len(names):
+            await update.message.reply_text(
+                "Pick a number from 1 to " + str(len(names)) + ".")
+            return
+        arg = names[index - 1]
+
     if names is not None and arg not in names:
         text = "Model '" + arg + "' not found."
         if names:
@@ -344,7 +468,7 @@ async def temp_cmd(update, ctx):
 async def reset_cmd(update, ctx):
     if not _is_allowed(update):
         return
-    STATE.history.clear()
+    STATE.active_history(update.effective_user.id).clear()
     STATE.save()
     await update.message.reply_text("History cleared 🧹 (system prompt unchanged)")
 
@@ -352,9 +476,10 @@ async def reset_cmd(update, ctx):
 async def undo_cmd(update, ctx):
     if not _is_allowed(update):
         return
+    history = STATE.active_history(update.effective_user.id)
     removed = 0
-    while STATE.history and removed < 2:
-        STATE.history.pop()
+    while history and removed < 2:
+        history.pop()
         removed += 1
     STATE.save()
     if removed:
@@ -367,9 +492,10 @@ async def retry_cmd(update, ctx):
     if not _is_allowed(update):
         return
     async with _lock:
-        if STATE.history and STATE.history[-1]["role"] == "assistant":
-            STATE.history.pop()
-        if not STATE.history or STATE.history[-1]["role"] != "user":
+        history = STATE.active_history(update.effective_user.id)
+        if history and history[-1]["role"] == "assistant":
+            history.pop()
+        if not history or history[-1]["role"] != "user":
             await update.message.reply_text("Nothing to retry.")
             return
         STATE.save()
@@ -430,7 +556,8 @@ async def settings_cmd(update, ctx):
         "Model: " + STATE.model,
         "Thinking: " + ("on" if STATE.think else "off"),
         "Temperature: " + str(temp),
-        "History: " + str(max(0, min(len(STATE.history), STATE.history_limit))) + " messages",
+        "History: " + str(max(0, min(len(STATE.active_history(
+            update.effective_user.id)), STATE.history_limit))) + " messages",
         "System prompt: " + (prompt or "(none)"),
         "Presets: " + (", ".join(sorted(STATE.presets)) or "(none)"),
         "Backend: " + CFG.base_url,
@@ -449,11 +576,41 @@ async def reply(update, ctx):
         await update.message.reply_text("⏳ Still generating — your message is queued.")
     async with _lock:
         print("Got message:", update.message.text[:50])
-        STATE.history.append({"role": "user", "content": update.message.text})
+        STATE.active_history(update.effective_user.id).append(
+            {"role": "user", "content": update.message.text})
         STATE.save()
         start = time.time()
         await _generate_and_reply(update.message)
         print("Replied in", round(time.time() - start, 1), "seconds")
+
+
+async def stop_callback(update, ctx):
+    """Handle the inline Stop button. Deliberately does not take _lock."""
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    try:
+        if not _is_allowed(update):
+            await query.answer("Not allowed")
+            return
+        data = getattr(query, "data", "") or ""
+        run_id = data[5:] if data.startswith("stop:") else ""
+        run = _runs.get(run_id)
+        if run is None:
+            await query.answer("Already finished")
+            return
+        owner = run.get("user_id")
+        if owner is not None and update.effective_user.id != owner:
+            await query.answer(
+                "Only the person who sent the message can stop it.",
+                show_alert=True)
+            return
+        token = run.get("token")
+        if token is not None:
+            token.cancel()
+        await query.answer("Stopping…")
+    except Exception as e:
+        print("Stop button failed:", e)
 
 
 # ---------- startup ----------
@@ -484,28 +641,40 @@ def run(cfg):
     lock = InstanceLock(cfg.lock_path()).acquire()
     try:
         CFG = cfg
-        STATE = ChatState(cfg.state_path(), cfg.history_limit)
+        per_user = bool(getattr(cfg, "per_user_history", False))
+        STATE = ChatState(cfg.state_path(), cfg.history_limit,
+                          per_user_history=per_user)
         STATE.load()
+        STATE.per_user_history = per_user  # the config file wins over state
         if not STATE.model:
             STATE.model = cfg.model
 
         print("Starting bot...")
         print(_check_backend())
-        app = ApplicationBuilder().token(cfg.token).post_init(_post_init).build()
-        app.add_handler(CommandHandler("start", start_cmd))
-        app.add_handler(CommandHandler("help", help_cmd))
-        app.add_handler(CommandHandler("ping", ping))
-        app.add_handler(CommandHandler("system", system_cmd))
-        app.add_handler(CommandHandler("preset", preset_cmd))
-        app.add_handler(CommandHandler("model", model_cmd))
-        app.add_handler(CommandHandler("think", think_cmd))
-        app.add_handler(CommandHandler("temp", temp_cmd))
-        app.add_handler(CommandHandler("reset", reset_cmd))
-        app.add_handler(CommandHandler("undo", undo_cmd))
+        stop_enabled = bool(getattr(cfg, "stop_button", True))
+        builder = ApplicationBuilder().token(cfg.token).post_init(_post_init)
+        if stop_enabled:
+            # Two is enough: one generation plus the Stop callback. Commands
+            # still queue behind _lock, exactly as before.
+            builder = builder.concurrent_updates(2)
+        app = builder.build()
+        app.add_handler(CommandHandler("start", _serialized(start_cmd)))
+        app.add_handler(CommandHandler("help", _serialized(help_cmd)))
+        app.add_handler(CommandHandler("ping", _serialized(ping)))
+        app.add_handler(CommandHandler("system", _serialized(system_cmd)))
+        app.add_handler(CommandHandler("preset", _serialized(preset_cmd)))
+        app.add_handler(CommandHandler("model", _serialized(model_cmd)))
+        app.add_handler(CommandHandler("think", _serialized(think_cmd)))
+        app.add_handler(CommandHandler("temp", _serialized(temp_cmd)))
+        app.add_handler(CommandHandler("reset", _serialized(reset_cmd)))
+        app.add_handler(CommandHandler("undo", _serialized(undo_cmd)))
+        # retry already takes _lock itself
         app.add_handler(CommandHandler("retry", retry_cmd))
-        app.add_handler(CommandHandler("users", users_cmd))
-        app.add_handler(CommandHandler("settings", settings_cmd))
+        app.add_handler(CommandHandler("users", _serialized(users_cmd)))
+        app.add_handler(CommandHandler("settings", _serialized(settings_cmd)))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply))
+        if stop_enabled:
+            app.add_handler(CallbackQueryHandler(stop_callback, pattern=r"^stop:"))
         print("Waiting for messages.")
         app.run_polling()
     finally:

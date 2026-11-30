@@ -15,7 +15,9 @@ aren't patched.
 
 | Version | Supported |
 | ------- | --------- |
-| 0.1.x   | Yes       |
+| 0.3.x   | Yes       |
+| 0.2.x   | No        |
+| 0.1.x   | No        |
 
 ## If your bot token leaks
 

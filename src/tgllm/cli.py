@@ -13,7 +13,8 @@ import requests
 from telegram.error import Conflict
 
 from . import __version__, bot, llm
-from .config import Config, ConfigError, DEFAULT_BASE_URL
+from .config import (Config, ConfigError, DEFAULT_BASE_URL,
+                     normalize_base_url)
 from .lock import AlreadyRunning
 from .state import ChatState
 
@@ -152,6 +153,15 @@ def wait_for_user_message(token, timeout=120):
 
 # ---------- setup wizard ----------
 
+def _set_base_url(cfg, value):
+    """Clean a backend URL and tell the user when it was adjusted."""
+    clean, changed = normalize_base_url(value)
+    if changed:
+        info("Using " + clean
+             + " (endpoints are added automatically; /models is not part of the URL)")
+    cfg.base_url = clean
+
+
 def cmd_setup(args):
     cfg = Config(args.config)
     # re-running setup should prefill from the existing config
@@ -160,6 +170,8 @@ def cmd_setup(args):
             cfg.load()
         except ConfigError:
             pass  # broken config: the wizard is exactly how you replace it
+        if getattr(cfg, "base_url_was_normalized", False):
+            info("Using " + cfg.base_url + " (backend URL adjusted)")
     # these attrs only exist when argparse parsed the setup subcommand
     arg_token = getattr(args, "token", None)
     arg_owner_ids = getattr(args, "owner_id", None)
@@ -261,21 +273,38 @@ def cmd_setup(args):
 
     # --- backend ---
     if arg_url:
-        cfg.base_url = arg_url.rstrip("/")
+        _set_base_url(cfg, arg_url)
     else:
         print("\nWhich OpenAI-compatible backend should the bot use?")
         print("  Ollama:      http://localhost:11434/v1  (default)")
         print("  LM Studio:   http://localhost:1234/v1")
         print("  llama.cpp:   http://localhost:8080/v1\n")
-        cfg.base_url = ask("Backend URL",
-                           default=legacy.get("base_url") or cfg.base_url or DEFAULT_BASE_URL
-                           ).rstrip("/")
+        _set_base_url(cfg, ask(
+            "Backend URL",
+            default=legacy.get("base_url") or cfg.base_url or DEFAULT_BASE_URL))
 
     print("Checking " + cfg.base_url + " ...")
-    models = llm.list_models(cfg.base_url)
+    api_key = getattr(cfg, "api_key", None) or None
+    models = llm.list_models(cfg.base_url, api_key=api_key)
+    if models is None and not api_key:
+        status = llm.last_models_status()
+        if status in (401, 403):
+            info("The backend wants an API key (HTTP " + str(status) + ").")
+            if ask_yes_no("Enter an API key now?", True):
+                cfg.api_key = ask("API key", secret=True)
+                api_key = cfg.api_key
+                models = llm.list_models(cfg.base_url, api_key=api_key)
+        elif not cfg.base_url.rstrip("/").endswith("/v1"):
+            alternative = cfg.base_url.rstrip("/") + "/v1"
+            if llm.list_models(alternative) is not None:
+                info("Found an OpenAI-compatible API at " + alternative)
+                if ask_yes_no("Use " + alternative + "?", True):
+                    cfg.base_url = alternative
+                    models = llm.list_models(alternative)
     if models is None:
         fail("Cannot reach the backend.")
-        info("You can still save this config, but the bot won't work until it's reachable.")
+        info("Start it first, then run setup again. You can still save this "
+             "config, but the bot won't work until it's reachable.")
     else:
         ok("Backend reachable, " + str(len(models)) + " model(s) installed.")
 
@@ -328,6 +357,8 @@ def cmd_doctor(args):
         return 1
     ok("Config file: " + cfg.path)
     cfg.load()
+    if getattr(cfg, "base_url_was_normalized", False):
+        info("Using " + cfg.base_url + " (backend URL adjusted)")
 
     failures = 0
 
@@ -352,9 +383,16 @@ def cmd_doctor(args):
     else:
         bad("No allowed users configured — nobody will be able to use the bot.")
 
-    models = llm.list_models(cfg.base_url)
+    api_key = getattr(cfg, "api_key", None) or None
+    models = llm.list_models(cfg.base_url, api_key=api_key)
     if models is None:
-        bad("Backend unreachable at " + cfg.base_url)
+        status = llm.last_models_status()
+        if status in (401, 403):
+            bad("Backend at " + cfg.base_url + " requires auth (HTTP "
+                + str(status) + "). Set api_key with 'tgllm setup'.")
+        else:
+            bad("Backend unreachable at " + cfg.base_url
+                + " (is it running?)")
     else:
         ok("Backend reachable at " + cfg.base_url + " (" + str(len(models)) + " models)")
         if not cfg.model:
@@ -363,6 +401,15 @@ def cmd_doctor(args):
             ok("Default model installed: " + cfg.model)
         else:
             bad("Default model '" + cfg.model + "' is not installed on the backend.")
+        if cfg.model:
+            probe = llm.check_chat(
+                cfg.base_url, cfg.model, api_key=api_key,
+                timeout=min(20, getattr(cfg, "request_timeout", 20)))
+            if probe.get("ok"):
+                ok("Chat works (model " + cfg.model + ", first token "
+                   + str(round(probe["latency"], 2)) + "s)")
+            else:
+                bad("Chat failed: " + probe.get("error", "?"))
 
     state = cfg.state_path()
     try:
@@ -391,11 +438,16 @@ def cmd_config(args):
     print("  Config file:    " + cfg.path)
     print("  State file:     " + cfg.state_path())
     print("  Bot token:      " + cfg.masked_token())
+    print("  API key:        " + cfg.masked_api_key())
     print("  Allowed users:  " + (", ".join(str(u) for u in cfg.allowed_users) or "(none)"))
     print("  Backend URL:    " + cfg.base_url)
     print("  Default model:  " + (cfg.model or "(none)"))
     print("  Active model:   " + (state.model or cfg.model or "(none)") + "  (from /model)")
     print("  History limit:  " + str(cfg.history_limit))
+    print("  Request timeout:" + " " + str(cfg.request_timeout) + "s")
+    print("  Max tokens:     " + str(cfg.max_tokens or "(model default)"))
+    print("  Per-user hist.: " + ("yes" if cfg.per_user_history else "no"))
+    print("  Stop button:    " + ("yes" if cfg.stop_button else "no"))
     return 0
 
 
@@ -408,6 +460,8 @@ def cmd_run(args):
         info("Run 'tgllm setup' first.")
         return 1
     cfg.load()
+    if getattr(cfg, "base_url_was_normalized", False):
+        info("Using " + cfg.base_url + " (backend URL adjusted)")
     if not cfg.token or not cfg.allowed_users:
         fail("Config is incomplete (need token and at least one allowed user).")
         info("Run 'tgllm setup' to fix it.")

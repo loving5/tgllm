@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.3.0 - 2026-11-30
+
+- Backend URLs are cleaned up when loaded: a pasted
+  `http://host:port/v1/models` (or `/v1/chat/completions`) now becomes
+  `http://host:port/v1`, and `tgllm setup`, `run` and `doctor` say when they
+  adjusted it.
+- `tgllm doctor` sends a real one-word chat request, not just `/models`, so a
+  wrong model name or a broken chat endpoint is reported before you message the
+  bot. `tgllm run` prints the same check and still starts if it fails.
+- Servers that ignore `"stream": true` and return a normal JSON completion now
+  work instead of producing an empty reply.
+- Backend failures in Telegram now include a next step (start the backend,
+  check the API key, check the `/v1` URL, or pick another model) instead of
+  only the raw HTTP text.
+- Optional `api_key` config value (and `TGLLM_API_KEY`) sends a bearer token.
+  Setup only asks for it when the backend answers 401/403.
+- Optional `request_timeout`, `max_tokens`, `extra_body` and `extra_headers`
+  settings, plus `TGLLM_REQUEST_TIMEOUT` and `TGLLM_MAX_TOKENS`.
+- Optional `per_user_history` keeps a separate conversation per allowed user.
+  It is off by default, so shared history works exactly as before.
+- `/model` accepts a number from the displayed list and `/model default` goes
+  back to the model configured in `config.json`.
+- A Stop button appears under a streaming reply. It is on by default, works
+  only for the person who sent the message, keeps a non-empty partial answer in
+  the conversation, and sends the rest of the request away. Set
+  `"stop_button": false` to turn it off.
+- README troubleshooting section for "backend not reachable" and the
+  `/v1` versus `/v1/models` mistake.
+
 ## 0.2.1 - 2026-11-30
 
 - The Windows installer now creates a folder named `tgllm` inside the location

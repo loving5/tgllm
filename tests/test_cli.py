@@ -356,3 +356,67 @@ def test_run_reports_telegram_conflict(monkeypatch, tmp_path, capsys):
     assert rc == 1
     assert "already polling" in out
     assert "Traceback" not in out
+
+
+# ---------- phase 1/2 guardrails ----------
+
+def test_setup_normalizes_pasted_endpoint_url(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli.llm, "list_models", two_models)
+    rc = cli.main(["setup", "--token", "faketoken", "--owner-id", "1",
+                   "--url", "http://h:8787/v1/models", "--model", "model-a"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "backend URL adjusted" in out.lower() or "/models is not part" in out
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["base_url"] == "http://h:8787/v1"
+
+
+def test_setup_asks_for_api_key_on_401(monkeypatch, tmp_path):
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    calls = []
+
+    def flaky(*args, **kwargs):
+        calls.append(kwargs.get("api_key"))
+        return None if len(calls) == 1 else ["model-a"]
+
+    monkeypatch.setattr(cli.llm, "list_models", flaky)
+    monkeypatch.setattr(cli.llm, "last_models_status", lambda: 401)
+    feed(monkeypatch, ["y", "secret-api-key"])
+    rc = cli.main(["setup", "--token", "faketoken", "--owner-id", "1",
+                   "--url", "http://h:8787/v1", "--model", "model-a"])
+    assert rc == 0
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert cfg["api_key"] == "secret-api-key"
+    assert calls[0] is None
+    assert calls[1] == "secret-api-key"
+
+
+def test_doctor_reports_chat_probe_failure(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / "config.json"
+    _write_config(cfg_path)
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli.llm, "list_models", lambda *a, **k: ["model-a"])
+    monkeypatch.setattr(cli.llm, "check_chat", lambda *a, **k: {
+        "ok": False, "error": "model 'model-a' was not accepted"})
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "Chat failed" in out
+    assert "not accepted" in out
+
+
+def test_doctor_distinguishes_auth_from_unreachable(monkeypatch, tmp_path, capsys):
+    cfg_path = tmp_path / "config.json"
+    _write_config(cfg_path)
+    monkeypatch.setenv("TGLLM_CONFIG", str(cfg_path))
+    monkeypatch.setattr(cli, "validate_token", valid_token)
+    monkeypatch.setattr(cli.llm, "list_models", lambda *a, **k: None)
+    monkeypatch.setattr(cli.llm, "last_models_status", lambda: 401)
+    rc = cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "requires auth" in out

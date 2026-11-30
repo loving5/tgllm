@@ -15,12 +15,20 @@ class FakeMessage:
         self.text = text
         self.edit_count = 0
         self.deleted = False
+        self.reply_markup = None
+        self.markup_cleared = False
 
-    async def edit_text(self, text):
+    async def edit_text(self, text, reply_markup=None):
         self.edit_count += 1
-        m = FakeMessage(text)
-        m.edit_count = self.edit_count
-        return m
+        self.text = text
+        if reply_markup is not None:
+            self.reply_markup = reply_markup
+        return self
+
+    async def edit_reply_markup(self, reply_markup=None):
+        self.reply_markup = reply_markup
+        self.markup_cleared = True
+        return self
 
     async def delete(self):
         self.deleted = True
@@ -30,8 +38,9 @@ class FakeReplyTo:
     def __init__(self):
         self.sent = []
 
-    async def reply_text(self, text):
+    async def reply_text(self, text, reply_markup=None):
         m = FakeMessage(text)
+        m.reply_markup = reply_markup
         self.sent.append(m)
         return m
 
@@ -106,8 +115,9 @@ class _FakeReplyMessage:
         self.chat = _FakeChat()
         self.replies = []
 
-    async def reply_text(self, text):
+    async def reply_text(self, text, reply_markup=None):
         m = FakeMessage(text)
+        m.reply_markup = reply_markup
         self.replies.append(m)
         return m
 
@@ -286,6 +296,9 @@ def test_run_releases_lock_when_polling_fails(monkeypatch, tmp_path):
         def post_init(self, *args):
             return self
 
+        def concurrent_updates(self, *args):
+            return self
+
         def build(self):
             return FakeApp()
 
@@ -433,6 +446,298 @@ def test_retry_with_nothing_to_retry(bot_state, monkeypatch):
 
     run(go())
     assert "Nothing to retry" in upd.message.replies[0]
+
+
+def test_model_switch_accepts_number(bot_state, monkeypatch):
+    monkeypatch.setattr(bot.llm, "list_models", lambda *a, **k: ["model-a", "model-b"])
+    run(bot.model_cmd(_cmd_update("/model 2"), None))
+    assert bot_state.model == "model-b"
+
+    upd = _cmd_update("/model 9")
+    run(bot.model_cmd(upd, None))
+    assert bot_state.model == "model-b"
+    assert "1 to 2" in upd.message.replies[0]
+
+
+def test_model_default_resets_to_config(bot_state, monkeypatch):
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1],
+                                                    base_url="http://x",
+                                                    model="model-a"))
+    bot_state.model = "model-b"
+    run(bot.model_cmd(_cmd_update("/model default"), None))
+    assert bot_state.model == "model-a"
+
+
+def test_model_list_numbers_installed(bot_state, monkeypatch):
+    monkeypatch.setattr(bot.llm, "list_models", lambda *a, **k: ["model-a", "model-b"])
+    upd = _cmd_update("/model")
+    run(bot.model_cmd(upd, None))
+    assert "1) model-a" in upd.message.replies[0]
+
+
+def test_per_user_history_commands_only_touch_own_list(bot_state, monkeypatch):
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1, 2],
+                                                    base_url="http://x"))
+    bot_state.per_user_history = True
+    bot_state.active_history(1).extend([
+        {"role": "user", "content": "one-u"},
+        {"role": "assistant", "content": "one-a"}])
+    bot_state.active_history(2).extend([
+        {"role": "user", "content": "two-u"},
+        {"role": "assistant", "content": "two-a"}])
+
+    run(bot.reset_cmd(_cmd_update("/reset", user_id=1), None))
+    assert bot_state.active_history(1) == []
+    assert len(bot_state.active_history(2)) == 2
+
+    run(bot.undo_cmd(_cmd_update("/undo", user_id=2), None))
+    assert bot_state.active_history(2) == []
+
+
+def test_generate_uses_per_user_history(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"), per_user_history=True)
+    state.active_history(7).append({"role": "user", "content": "seven"})
+    state.active_history(8).append({"role": "user", "content": "eight"})
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    captured = {}
+
+    def fake_payload(model, messages, **kwargs):
+        captured["messages"] = messages
+        return {}
+
+    monkeypatch.setattr(bot.llm, "build_payload", fake_payload)
+    monkeypatch.setattr(bot.llm, "stream_chat", lambda *a, **k: iter([("text", "ok")]))
+
+    message = _FakeReplyMessage()
+    message.from_user = SimpleNamespace(id=7)
+    run(bot._generate_and_reply(message))
+    assert captured["messages"] == [{"role": "user", "content": "seven"}]
+
+
+def test_generate_passes_request_settings(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(
+        base_url="http://x", api_key="k", request_timeout=42,
+        extra_headers={"X-Test": "1"}, max_tokens=10,
+        extra_body={"top_p": 0.5}, stop_button=False))
+    seen = {}
+
+    def fake_payload(model, messages, **kwargs):
+        seen["payload_kwargs"] = kwargs
+        return {}
+
+    def fake_stream(base_url, payload, **kwargs):
+        seen["stream_kwargs"] = kwargs
+        return iter([("text", "ok")])
+
+    monkeypatch.setattr(bot.llm, "build_payload", fake_payload)
+    monkeypatch.setattr(bot.llm, "stream_chat", fake_stream)
+    run(bot._generate_and_reply(_FakeReplyMessage()))
+
+    assert seen["payload_kwargs"]["max_tokens"] == 10
+    assert seen["payload_kwargs"]["extra_body"] == {"top_p": 0.5}
+    assert seen["stream_kwargs"] == {"api_key": "k", "timeout": 42,
+                                     "headers": {"X-Test": "1"}}
+
+
+def test_generate_error_is_actionable(bot_state, monkeypatch):
+    import requests
+
+    bot_state.history = [{"role": "user", "content": "hi"}]
+
+    def failing(*a, **k):
+        raise requests.ConnectionError("connection refused")
+
+    monkeypatch.setattr(bot.llm, "stream_chat", failing)
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+    shown = message.replies[0].text
+    assert "not running" in shown
+    assert "http://x" in shown
+
+
+class _FakeCancelToken:
+    def __init__(self):
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
+
+class _FakeQuery:
+    def __init__(self, data):
+        self.data = data
+        self.answers = []
+
+    async def answer(self, text=None, **kwargs):
+        self.answers.append((text, kwargs))
+
+
+def _callback_update(user_id, data):
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        callback_query=_FakeQuery(data),
+    )
+
+
+def test_serialized_handler_waits_for_generation_lock(monkeypatch):
+    async def handler(update, ctx):
+        return "ran"
+
+    monkeypatch.setattr(bot, "_lock", asyncio.Lock())
+    wrapped = bot._serialized(handler)
+
+    async def go():
+        await bot._lock.acquire()
+        task = asyncio.create_task(wrapped(None, None))
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        bot._lock.release()
+        assert await task == "ran"
+
+    run(go())
+
+
+def test_stop_callback_requester_only(monkeypatch):
+    token = _FakeCancelToken()
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1, 2],
+                                                    base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {"abc": {"token": token, "user_id": 1}})
+
+    other = _callback_update(2, "stop:abc")
+    run(bot.stop_callback(other, None))
+    assert token.cancelled is False
+    assert "Only the person" in other.callback_query.answers[0][0]
+
+    owner = _callback_update(1, "stop:abc")
+    run(bot.stop_callback(owner, None))
+    assert token.cancelled is True
+    assert owner.callback_query.answers[0][0] == "Stopping…"
+
+
+def test_stop_callback_ignores_stale_id(monkeypatch):
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(allowed_users=[1],
+                                                    base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+    upd = _callback_update(1, "stop:gone")
+    run(bot.stop_callback(upd, None))
+    assert upd.callback_query.answers[0][0] == "Already finished"
+
+
+def test_stop_keyboard_callback_data():
+    keyboard = bot._stop_keyboard("abc123")
+    button = keyboard.inline_keyboard[0][0]
+    assert button.callback_data == "stop:abc123"
+    assert "Stop" in button.text
+
+
+def test_generate_stop_saves_partial_and_clears_button(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+
+    def fake_stream(*args, **kwargs):
+        yield "text", "partial"
+        raise bot.llm.StreamCancelled()
+
+    monkeypatch.setattr(bot.llm, "stream_chat", fake_stream)
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+
+    assert state.history[-1] == {"role": "assistant", "content": "partial"}
+    assert "Stopped" in message.replies[0].text
+    assert "partial" in message.replies[0].text
+    assert message.replies[0].markup_cleared is True
+    assert bot._runs == {}
+
+
+def test_generate_stop_before_token_saves_nothing(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+
+    def fake_stream(*args, **kwargs):
+        raise bot.llm.StreamCancelled()
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(bot.llm, "stream_chat", fake_stream)
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+
+    assert state.history == [{"role": "user", "content": "hi"}]
+    assert "Stopped" in message.replies[0].text
+    assert message.replies[0].markup_cleared is True
+    assert bot._runs == {}
+
+
+def test_generate_normal_completion_clears_stop_button(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+    monkeypatch.setattr(bot.llm, "stream_chat",
+                        lambda *a, **k: iter([("text", "hello")]))
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+    assert message.replies[0].text == "hello"
+    assert message.replies[0].markup_cleared is True
+    assert bot._runs == {}
+
+
+def test_generate_registers_real_cancel_token(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+    captured = {}
+
+    def fake_stream(*args, **kwargs):
+        captured["cancel"] = kwargs.get("cancel")
+        return iter([])
+
+    monkeypatch.setattr(bot.llm, "stream_chat", fake_stream)
+    run(bot._generate_and_reply(_FakeReplyMessage()))
+    assert isinstance(captured["cancel"], bot.llm.CancelToken)
+    assert bot._runs == {}
+
+
+def test_generate_stop_disabled_has_no_keyboard(monkeypatch, tmp_path):
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x",
+                                                    stop_button=False))
+    monkeypatch.setattr(bot, "_runs", {})
+    monkeypatch.setattr(bot.llm, "stream_chat",
+                        lambda *a, **k: iter([("text", "hello")]))
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+    assert message.replies[0].reply_markup is None
+    assert message.replies[0].markup_cleared is False
+    assert bot._runs == {}
 
 
 def test_generate_sends_system_prompt_and_current_turn(bot_state, monkeypatch):

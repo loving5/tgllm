@@ -73,12 +73,17 @@ Type `/` in the chat to see the full list.
 | `/start`, `/help` | Short intro and the command list |
 | `/system <text>` | Set the system prompt. `/system` on its own shows it, `/system clear` removes it |
 | `/preset` | Save and reuse prompts: `/preset save coder <text>`, `/preset coder` to apply, plus `/preset list` and `/preset del coder` |
-| `/model` | List installed models. `/model <name>` switches |
+| `/model` | List installed models. `/model <name>` or `/model <number>` switches; `/model default` goes back to the config model |
 | `/think on\|off` | Turn the model's thinking on or off |
 | `/temp <0.0-2.0>` | Set temperature. `/temp default` goes back to the model's default |
 | `/reset`, `/retry`, `/undo` | Clear the conversation, regenerate the last reply, or drop the last exchange |
 | `/users` | List approved users. The first ID on the list can add or remove others with `/users add <id>` and `/users remove <id>` |
 | `/settings`, `/ping` | Show current settings, or check the bot and backend are alive |
+
+While a reply is streaming, a Stop button appears under it. Only the person
+who sent the message can press it. Stopping keeps the partial answer in the
+conversation. It stops the request on your side; the model server may keep
+working for a moment. Set `"stop_button": false` in the config to turn it off.
 
 ## Config
 
@@ -89,8 +94,9 @@ Config lives in your user folder rather than the repo:
 
 `--config <path>` or `TGLLM_CONFIG` moves it elsewhere. The config file's
 values can be overridden with environment variables: `TGLLM_TOKEN`,
-`TGLLM_ALLOWED_USERS` (comma separated), `TGLLM_BASE_URL`, `TGLLM_MODEL`. The
-file itself is still required — `tgllm setup` creates it.
+`TGLLM_ALLOWED_USERS` (comma separated), `TGLLM_BASE_URL`, `TGLLM_MODEL`,
+`TGLLM_API_KEY`, `TGLLM_REQUEST_TIMEOUT`, `TGLLM_MAX_TOKENS`. The file itself
+is still required — `tgllm setup` creates it.
 
 ```json
 {
@@ -102,6 +108,23 @@ file itself is still required — `tgllm setup` creates it.
 }
 ```
 
+Everything except `token` and `allowed_users` is optional. These extras are
+safe to leave out and only matter if you need them:
+
+| Key | |
+|---|---|
+| `api_key` | Sent as `Authorization: Bearer ...`. `tgllm setup` asks for it only when the backend answers 401/403 |
+| `request_timeout` | Seconds to wait for the backend (default 900) |
+| `max_tokens` | Cap on the reply length. Omit for the model's default |
+| `extra_body` | Object merged into the chat request (for example `{"top_p": 0.9}`) |
+| `extra_headers` | Object added to the HTTP request headers |
+| `per_user_history` | `true` gives each allowed user their own conversation. Default `false` (shared) |
+| `stop_button` | Show the inline Stop button and process updates concurrently. Default `true`. Set `false` to disable it and keep strictly one-at-a-time updates |
+
+The backend URL is the API root, normally ending in `/v1`. Leave `/models`
+and `/chat/completions` off — tgllm adds those itself. Setup and doctor clean
+up a pasted endpoint URL and say when they changed it.
+
 ## Backends
 
 Anything with a `/v1/chat/completions` endpoint should work. Tested with:
@@ -109,6 +132,26 @@ Anything with a `/v1/chat/completions` endpoint should work. Tested with:
 - Ollama: `http://localhost:11434/v1` (the default)
 - LM Studio: `http://localhost:1234/v1`
 - llama.cpp server: `http://localhost:8080/v1`
+
+## Troubleshooting
+
+"The backend is not reachable" or `/ping` says it cannot connect: the bot does
+not start your model server. Start Ollama, LM Studio, llama.cpp or whatever you
+use first, then try again.
+
+If the bot says the backend is reachable but replies fail, run `tgllm doctor`.
+It now sends a tiny chat request as well as listing models, so it catches a
+wrong model name, a missing API key, or a server that does not really speak the
+chat API.
+
+One common mistake is using the URL you tested in a browser. The backend URL is
+the API root, normally ending in `/v1`:
+
+    http://localhost:8787/v1
+
+not `http://localhost:8787/v1/models`. tgllm adds `/models` and
+`/chat/completions` itself. Setup and doctor clean up a pasted endpoint URL and
+tell you when they do.
 
 ## Privacy and security
 

@@ -101,6 +101,48 @@ def test_load_ignores_wrong_value_types(tmp_path):
     assert (s2.think, s2.temperature, s2.system_prompt) == (False, 0.5, "be nice")
 
 
+def test_per_user_histories_are_isolated(tmp_path):
+    path = str(tmp_path / "state.json")
+    s = ChatState(path, per_user_history=True)
+    s.active_history(1).append({"role": "user", "content": "one"})
+    s.active_history(2).append({"role": "user", "content": "two"})
+    assert s.messages(1) == [{"role": "user", "content": "one"}]
+    assert s.messages(2) == [{"role": "user", "content": "two"}]
+    assert s.history == []
+
+    s.save()
+    s2 = ChatState(path)
+    s2.load()
+    assert s2.per_user_history is True
+    assert s2.messages(1) == [{"role": "user", "content": "one"}]
+    assert s2.messages(2) == [{"role": "user", "content": "two"}]
+
+
+def test_per_user_history_limit_applies_per_user(tmp_path):
+    path = str(tmp_path / "state.json")
+    s = ChatState(path, history_limit=2, per_user_history=True)
+    s.active_history(1).extend([
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "c"},
+    ])
+    s.save()
+    s2 = ChatState(path, history_limit=2)
+    s2.load()
+    # the limit and "never start with an assistant turn" apply per user
+    assert s2.messages(1) == [{"role": "user", "content": "c"}]
+
+
+def test_default_state_file_has_no_per_user_keys(tmp_path):
+    path = str(tmp_path / "state.json")
+    s = ChatState(path)
+    s.history = [{"role": "user", "content": "hi"}]
+    s.save()
+    data = json.loads(open(path, encoding="utf-8").read())
+    assert "histories" not in data
+    assert "per_user_history" not in data
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX permissions only")
 def test_state_file_is_owner_only(tmp_path):
     path = str(tmp_path / "state.json")
