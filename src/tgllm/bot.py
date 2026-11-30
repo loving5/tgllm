@@ -82,7 +82,10 @@ async def _clear_stop_button(sent):
         await sent[0].edit_reply_markup(
             reply_markup=InlineKeyboardMarkup([]))
     except Exception as e:
-        print("Could not clear stop button:", e)
+        # "Message is not modified" just means the keyboard is already gone,
+        # which is exactly what we wanted.
+        if "message is not modified" not in str(e).lower():
+            print("Could not clear stop button:", e)
 
 
 async def _keep_typing(chat):
@@ -94,17 +97,25 @@ async def _keep_typing(chat):
         pass
 
 
-async def _refresh_messages(sent, reply_to, text):
-    """Edit/send messages so `sent` together show `text` (chunked to MSG_LIMIT)."""
+async def _refresh_messages(sent, reply_to, text, reply_markup=None):
+    """Edit/send messages so `sent` together show `text` (chunked to MSG_LIMIT).
+
+    Telegram treats an edit as a replacement, not a patch: an omitted
+    reply_markup deletes any inline keyboard. So the Stop button has to be
+    re-sent with every edit of the first message, or it vanishes after the
+    first token.
+    """
     text = text or "…"
     chunks = _chunk_text(text)
     for i, chunk in enumerate(chunks):
         try:
             if i < len(sent):
                 if sent[i].text != chunk:
-                    sent[i] = await sent[i].edit_text(chunk)
+                    sent[i] = await sent[i].edit_text(
+                        chunk, reply_markup=reply_markup if i == 0 else None)
             else:
-                sent.append(await reply_to.reply_text(chunk))
+                sent.append(await reply_to.reply_text(
+                    chunk, reply_markup=reply_markup if i == 0 else None))
         except Exception as e:
             print("Message update failed:", e)
     # If the final text is shorter than what was streamed (e.g. an error
@@ -128,6 +139,7 @@ async def _generate_and_reply(message):
     cancel = llm.CancelToken() if stop_enabled else None
     if run_id is not None:
         _runs[run_id] = {"token": cancel, "user_id": user_id}
+    markup = _stop_keyboard(run_id) if stop_enabled else None
 
     payload = llm.build_payload(
         STATE.model, STATE.messages(user_id),
@@ -162,11 +174,7 @@ async def _generate_and_reply(message):
     sent = []
     try:
         await message.chat.send_action("typing")
-        if stop_enabled:
-            sent.append(await message.reply_text(
-                "…", reply_markup=_stop_keyboard(run_id)))
-        else:
-            sent.append(await message.reply_text("…"))
+        sent.append(await message.reply_text("…", reply_markup=markup))
 
         thinking_parts, answer_parts = [], []
         error = None
@@ -184,13 +192,14 @@ async def _generate_and_reply(message):
             if now - last_edit >= EDIT_INTERVAL:
                 last_edit = now
                 display = "".join(answer_parts) or "💭 thinking…"
-                await _refresh_messages(sent, message, display)
+                await _refresh_messages(sent, message, display, markup)
 
         stopped = isinstance(error, llm.StreamCancelled)
         if error and not stopped:
             hint = llm.describe_error(error, CFG.base_url, STATE.model)
             print("Request failed:", error)
-            await _refresh_messages(sent, message, "Request failed: " + hint)
+            await _refresh_messages(sent, message,
+                                    "Request failed: " + hint, markup)
             return
 
         thinking = "".join(thinking_parts).strip()
@@ -207,7 +216,7 @@ async def _generate_and_reply(message):
             display = (answer + "\n\n" if answer else "") + "⏹ Stopped"
         else:
             display = answer or "(empty reply)"
-        await _refresh_messages(sent, message, display)
+        await _refresh_messages(sent, message, display, markup)
 
         # Don't persist an empty assistant turn: some backends reject empty
         # content on the next request. A non-empty partial is kept.

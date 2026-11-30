@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The Stop button no longer disappears after the first streamed token. Telegram
+  replaces a message's content *and* reply markup on edit, so editing the reply
+  without re-sending the keyboard silently removed it. Every edit of the first
+  message now re-sends the Stop button, and clearing an already-empty keyboard
+  (`message is not modified`) is no longer logged as an error.
+
 ## 0.3.0 - 2026-11-30
 
 - Backend URLs are cleaned up when loaded: a pasted

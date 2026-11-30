@@ -17,10 +17,12 @@ class FakeMessage:
         self.deleted = False
         self.reply_markup = None
         self.markup_cleared = False
+        self.edit_markups = []
 
     async def edit_text(self, text, reply_markup=None):
         self.edit_count += 1
         self.text = text
+        self.edit_markups.append(reply_markup)
         if reply_markup is not None:
             self.reply_markup = reply_markup
         return self
@@ -103,6 +105,25 @@ def test_refresh_chunks_by_utf16_units():
     assert len(sent) > 1
     assert all(len(m.text.encode("utf-16-le")) // 2 <= bot.MSG_LIMIT for m in sent)
     assert "".join(m.text for m in sent) == text
+
+
+def test_refresh_resends_markup_on_first_message_only():
+    """Regression: an edit without reply_markup deletes the Stop button."""
+    reply = FakeReplyTo()
+    markup = bot._stop_keyboard("abc")
+    sent = [FakeMessage("…")]
+    run(bot._refresh_messages(
+        sent, reply, "x" * (bot.MSG_LIMIT * 2 + 10), markup))
+    assert len(sent) == 3
+    assert sent[0].edit_markups == [markup]
+    assert sent[0].reply_markup is markup
+    # Newly created chunks never carry the button.
+    assert sent[1].reply_markup is None
+    assert sent[2].reply_markup is None
+
+    run(bot._refresh_messages(sent, reply, "short", markup))
+    assert sent[0].edit_markups == [markup, markup]
+    assert sent[0].reply_markup is markup
 
 
 class _FakeChat:
@@ -636,6 +657,47 @@ def test_stop_keyboard_callback_data():
     button = keyboard.inline_keyboard[0][0]
     assert button.callback_data == "stop:abc123"
     assert "Stop" in button.text
+
+
+def test_generate_streaming_keeps_stop_button(monkeypatch, tmp_path):
+    """Regression: Telegram drops a keyboard when an edit omits reply_markup."""
+    from tgllm.state import ChatState
+
+    state = ChatState(str(tmp_path / "state.json"))
+    state.history = [{"role": "user", "content": "hi"}]
+    monkeypatch.setattr(bot, "STATE", state)
+    monkeypatch.setattr(bot, "CFG", SimpleNamespace(base_url="http://x"))
+    monkeypatch.setattr(bot, "_runs", {})
+    monkeypatch.setattr(bot.llm, "stream_chat",
+                        lambda *a, **k: iter([("text", "he"), ("text", "llo")]))
+    message = _FakeReplyMessage()
+    run(bot._generate_and_reply(message))
+
+    assert message.replies[0].text == "hello"
+    assert message.replies[0].edit_markups
+    for markup in message.replies[0].edit_markups:
+        assert markup is not None
+        assert markup.inline_keyboard[0][0].callback_data.startswith("stop:")
+    assert message.replies[0].markup_cleared is True
+
+
+def test_clear_stop_button_ignores_not_modified(capsys):
+    class AlreadyClear(FakeMessage):
+        async def edit_reply_markup(self, reply_markup=None):
+            raise Exception("Message is not modified: specified new message "
+                            "content and reply markup are exactly the same")
+
+    run(bot._clear_stop_button([AlreadyClear("done")]))
+    assert capsys.readouterr().out == ""
+
+
+def test_clear_stop_button_reports_other_errors(capsys):
+    class Broken(FakeMessage):
+        async def edit_reply_markup(self, reply_markup=None):
+            raise Exception("boom")
+
+    run(bot._clear_stop_button([Broken("done")]))
+    assert "Could not clear stop button: boom" in capsys.readouterr().out
 
 
 def test_generate_stop_saves_partial_and_clears_button(monkeypatch, tmp_path):
