@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 - 2026-12-01
 
 - The Stop button no longer disappears after the first streamed token. Telegram
   replaces a message's content *and* reply markup on edit, so editing the reply
